@@ -3,8 +3,8 @@
 #   docker run --rm -v "$PWD:/w" -w /w python:3.14-alpine sh -c \
 #     "pip install pip-tools && pip-compile --generate-hashes --output-file=requirements.txt requirements.in"
 Flask==3.1.3
-cryptography==50.0.2
-SQLAlchemy==2.1.9
+cryptography==51.0.1
+SQLAlchemy==2.1.10
 Flask-SQLAlchemy==3.1.1
 Flask-WTF==1.3.0
 Flask-Login==0.6.3
@@ -17,7 +17,7 @@ asn1crypto==1.5.1
 # DoS-1: rate limiting is enabled by default (RATE_LIMIT_ENABLED=true)
 Flask-Limiter==4.1.1
 # Prometheus /metrics endpoint (only imported when METRICS_ENABLED=true)
-prometheus-client==0.26.0
+prometheus-client==0.27.0
 # F13 TOTP second factor: QR code for the enrolment page (pure Python, no dependencies)
 segno==1.6.6
 
