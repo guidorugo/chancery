@@ -97,6 +97,9 @@ _KEY_TYPE_NOTE = ("Key algorithm. Ed25519/Ed448 are refused by browsers and Wind
                   "server certificates. `ML-DSA-44`/`-65`/`-87` are post-quantum signature keys "
                   "(FIPS 204, RFC 9881): software key backend only, no PKCS#12 export, and the "
                   "relying party needs an ML-DSA capable stack (OpenSSL 3.5 or newer, for one).")
+# 3.10.0: what the forms show as a warning, for the API user. Accepted all the same.
+_DEPRECATION_NOTE = ("EC 256 (P-256) and `ED25519` are deprecated in NIST's transition timeline of "
+                     "December 2026 and disallowed after 31 December 2027; they are still accepted.")
 KEY_TYPE_FIELD = field("key_type", _KEY_TYPE_NOTE, enum=KEY_TYPES, default="RSA")
 CERT_KEY_TYPE_FIELD = field(
     "key_type", _KEY_TYPE_NOTE + " `ML-KEM-768`/`-1024` are post-quantum key-encapsulation keys "
@@ -106,7 +109,7 @@ CERT_KEY_TYPE_FIELD = field(
     "whatever the profile says.", enum=CERTIFICATE_KEY_TYPES, default="RSA")
 KEY_SIZE_FIELD = int_field("key_size", "Key size in bits: RSA within `MIN_RSA_KEY_SIZE`–`MAX_RSA_KEY_SIZE` "
                            "(see `info.x-chancery-limits`), EC 256/384/521; ignored for Ed25519/Ed448 "
-                           "and the post-quantum algorithms.",
+                           "and the post-quantum algorithms. " + _DEPRECATION_NOTE,
                            default=2048)
 SAN_FIELD = field("san", "Subject Alternative Names, one per line: a bare hostname or `DNS:`, `IP:` "
                   "(v4/v6), `EMAIL:`, `URI:`, `UPN:` entries. Any other prefix is a 400.")

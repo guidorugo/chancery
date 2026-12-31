@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_macros.html" import page_header %}
+{% from "_macros.html" import page_header, key_deprecation_note, key_deprecation_script %}
 {% block title %}Create Certificate - Chancery{% endblock %}
 {% block topbar %}Create Certificate{% endblock %}
 {% block content %}
@@ -60,6 +60,10 @@
                                     <option value="4096">4096</option>
                                 </select>
                             </div>
+                        </div>
+                        {# Full width, under both selects: the notice is a sentence, not a field hint. #}
+                        <div class="col-12">
+                            {{ key_deprecation_note() }}
                         </div>
                     </div>
                     <div class="mb-3">
@@ -225,6 +229,7 @@
 {% endblock %}
 
 {% block scripts %}
+{{ key_deprecation_script(csp_nonce) }}
 <script nonce="{{ csp_nonce }}">
 function updateKeySizes() {
     const keyType = document.getElementById('key_type').value;
@@ -254,6 +259,7 @@ function updateKeySizes() {
     if (pqNote) pqNote.hidden = keyType.indexOf('ML-DSA-') !== 0;
     var kemNote = document.getElementById('kem_note');
     if (kemNote) kemNote.hidden = keyType.indexOf('ML-KEM-') !== 0;
+    updateKeyAlgorithmNote();
     applyProfile();  // re-derive the Key Usage checkboxes for this key type
 }
 

@@ -87,3 +87,54 @@
     <button type="button" class="btn btn-sm btn-outline-secondary copy-btn" data-copy-target="#{{ id }}"><i class="bi bi-clipboard" aria-hidden="true"></i> {{ label }}</button>
 </div>
 {%- endmacro %}
+
+{# 3.10.0 — key-algorithm notices (texts and dates: services/algorithm_status.py).
+   key_deprecation_note()         the hidden warning under a key-type selector
+   key_deprecation_script(nonce)  fills and shows it for the selected type / size;
+                                  the page's updateKeySizes() ends by calling
+                                  updateKeyAlgorithmNote()
+   key_algorithm_alert(...)       the same warning for a key that already exists
+   key_algorithm_badge(...)       its short form, next to a key on a detail page
+   The key_algorithm_* names are Jinja globals (create_app), which is why these
+   macros work without `with context`. #}
+{% macro key_deprecation_note() -%}
+<div class="alert alert-warning py-2 px-3 mb-3 small" id="deprecated_note" role="note" hidden>
+    <i class="bi bi-exclamation-triangle-fill me-1" aria-hidden="true"></i><span id="deprecated_note_text"></span>
+    <a class="alert-link text-decoration-underline text-nowrap" href="{{ key_algorithm_source_url }}" target="_blank" rel="noopener noreferrer">NIST timeline</a>
+</div>
+{%- endmacro %}
+
+{% macro key_deprecation_script(nonce) -%}
+<script nonce="{{ nonce }}">
+// 3.10.0: the deprecation warning for the selected key type / size.
+var keyAlgorithmNotices = {{ key_algorithm_notices()|tojson }};
+function updateKeyAlgorithmNote() {
+    var type = document.getElementById('key_type'), size = document.getElementById('key_size');
+    var box = document.getElementById('deprecated_note');
+    if (!type || !box) return;
+    var text = keyAlgorithmNotices[type.value + ':' + (size ? size.value : '')] || keyAlgorithmNotices[type.value] || '';
+    document.getElementById('deprecated_note_text').textContent = text;
+    box.hidden = !text;
+}
+document.addEventListener('DOMContentLoaded', function () {
+    var size = document.getElementById('key_size');
+    if (size) size.addEventListener('change', updateKeyAlgorithmNote);
+    updateKeyAlgorithmNote();
+});
+</script>
+{%- endmacro %}
+
+{% macro key_algorithm_alert(key_type, key_size, lead='') -%}
+{%- set notice = key_algorithm_notice(key_type, key_size) -%}
+{%- if notice %}
+<div class="alert alert-warning py-2 px-3 small" id="deprecated_note" role="note">
+    <i class="bi bi-exclamation-triangle-fill me-1" aria-hidden="true"></i>{{ lead }}{{ notice.text }}
+    <a class="alert-link text-decoration-underline text-nowrap" href="{{ notice.url }}" target="_blank" rel="noopener noreferrer">NIST timeline</a>
+</div>
+{%- endif -%}
+{%- endmacro %}
+
+{% macro key_algorithm_badge(key_type, key_size) -%}
+{%- set notice = key_algorithm_notice(key_type, key_size) -%}
+{%- if notice %} <span class="badge bg-warning text-dark" data-bs-toggle="tooltip" title="{{ notice.text }}">{{ notice.label }}</span>{% endif -%}
+{%- endmacro %}

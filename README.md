@@ -363,6 +363,42 @@ nothing else is needed — the *Create CA* form simply offers HSM per-CA.
   docker compose exec -u app app flask keys migrate-to-hsm --ca-id 3 --yes   # just one, unattended
   ```
 
+## Deprecated key algorithms: P-256 and Ed25519
+
+On 30 December 2026 NIST published new statuses and dates for the public-key
+algorithms in use today ([*Cryptographic Algorithm
+Transitions*](https://csrc.nist.gov/projects/crypto-transitions); the page says
+they supersede the transition guidance of SP 800-131A and IR 8547), the same day
+a joint US-government statement advised moving off elliptic curves other than
+P-384 and P-521 on an accelerated timeline:
+
+| Algorithm | NIST status |
+|-----------|-------------|
+| Elliptic curves smaller than 384 bits — **P-256**, **Ed25519** | **deprecated now**, disallowed after 31 December 2027 (a signature made until then stays verifiable) |
+| RSA 2048 and larger, P-384, P-521, Ed448 | acceptable through 2028, deprecated from 2029; planned to be disallowed, like every quantum-vulnerable public-key algorithm, after 31 December 2032 |
+| ML-DSA, ML-KEM | acceptable |
+
+Since 3.10.0 Chancery says so wherever a key is chosen or approved:
+
+- the **Key type** block of the *Create CA*, *Create Certificate* and *Create CSR*
+  forms shows a warning as soon as EC 256 or Ed25519 is selected;
+- the **Sign CSR** page warns when the key in the request is one of the two, and
+  the **Renew** page warns that a renewal keeps the key type;
+- CA and certificate pages carry a *Deprecated algorithm* badge next to such a key.
+
+These are notices, not a policy: **nothing is refused**, existing CAs and
+certificates are untouched, and the API accepts the same values as before (the
+API reference carries the same note on `key_size`). To actually stop issuing for
+such keys, use certificate profiles: a profile can limit the key types and the EC
+curve sizes it accepts, and a CA can be limited to a list of profiles. Profiles
+do not govern the key of a CA itself. NIST says it will update its page as
+research is assessed — the dates Chancery shows are the ones published on
+30 December 2026.
+
+For a new CA that must outlive 2027 the choices are RSA, P-384, P-521 or Ed448
+(which the HSM can hold, and which are deprecated from 2029) or ML-DSA (which
+the HSM cannot hold — see below).
+
 ## Post-quantum keys: ML-DSA and ML-KEM
 
 Since 3.9.0 Chancery offers the two NIST post-quantum families its cryptography
@@ -412,9 +448,11 @@ Limits — all inherited from the libraries, none of them a policy choice:
 
 - **Software backend only for CA keys.** SoftHSM implements no ML-DSA
   mechanism, so a post-quantum CA key is a Fernet-encrypted software key: the
-  *Create CA* form disables the HSM option for these types, the API answers 400
-  for `key_backend=softhsm`, and `flask keys migrate-to-hsm` skips such CAs. An
-  HSM-held RSA / EC / EdDSA CA can still **issue** for ML-DSA and ML-KEM keys.
+  *Create CA* form says so in a warning when an ML-DSA type is selected (3.10.0)
+  and disables the HSM option, the CA's page repeats it next to *Key Protection*,
+  the API answers 400 for `key_backend=softhsm`, and `flask keys migrate-to-hsm`
+  skips such CAs. An HSM-held RSA / EC / EdDSA CA can still **issue** for ML-DSA
+  and ML-KEM keys.
 - **No PKCS#12.** The library cannot write these keys into a PKCS#12 bundle, so
   the certificate and the key are exported as PEM (the PKCS#12 controls are
   replaced by a note; the API refuses the export). For the same reason an

@@ -131,6 +131,17 @@ def _register_template_context(app):
             "update_repo": app.config.get("UPDATE_CHECK_REPO") or "guidorugo/chancery",
         }
 
+    # 3.10.0 key-algorithm notices. Jinja GLOBALS, not a context processor: the
+    # `_macros.html` macros that use them are imported without context.
+    from .services import algorithm_status
+    app.jinja_env.globals.update(
+        key_algorithm_notice=algorithm_status.notice,
+        key_algorithm_notices=algorithm_status.form_table,
+        key_algorithm_source_url=algorithm_status.SOURCE_URL,
+        key_hsm_notice=algorithm_status.hsm_notice,
+        key_hsm_pq_text=algorithm_status.HSM_PQ_TEXT,
+    )
+
     @app.context_processor
     def inject_dual_control():
         # Injected as a CALLABLE — templates say dual_control_active() — so

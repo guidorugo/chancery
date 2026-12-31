@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_macros.html" import expiry_badge, status_badge, page_header, kv, pem_block, empty_row %}
+{% from "_macros.html" import expiry_badge, status_badge, page_header, kv, pem_block, empty_row, key_algorithm_badge %}
 {% block title %}{{ ca.name }} #{{ ca.id }} - Chancery{% endblock %}
 {% block topbar %}CA &middot; {{ ca.name }}{% endblock %}
 {% block content %}
@@ -60,13 +60,14 @@
                     {% call kv("Type") %}{{ "Root CA" if ca.is_root else "Intermediate CA" }}{% endcall %}
                     {% if ca.parent %}{% call kv("Parent CA") %}<a href="{{ url_for('ca.detail', ca_id=ca.parent.id) }}">{{ ca.parent.name }}</a>{% endcall %}{% endif %}
                     {% call kv("Serial Number") %}<code>{{ ca.serial_number }}</code>{% endcall %}
-                    {% call kv("Key Type") %}{{ ca.key_display }}{% endcall %}
+                    {% call kv("Key Type") %}{{ ca.key_display }}{{ key_algorithm_badge(ca.key_type, ca.key_size) }}{% endcall %}
                     {% call kv("Key Protection") %}
                         {% if ca.key_backend == 'softhsm' %}
                         <span class="badge bg-info text-dark">HSM (SoftHSM / PKCS#11)</span>
                         {% if ca.key_label %}<code class="ms-1">{{ ca.key_label }}</code>{% endif %}
                         {% else %}
                         Software (encrypted at rest)
+                        {% if key_hsm_notice(ca.key_type) %}<span class="text-body-secondary" id="hsm_pq_reason">&middot; {{ key_hsm_notice(ca.key_type) }}</span>{% endif %}
                         {% endif %}
                     {% endcall %}
                     {% call kv("Private Key") %}
