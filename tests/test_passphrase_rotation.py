@@ -1,10 +1,13 @@
 """F18: master-passphrase rotation — the encrypted-column registry, the
 rotate/check services, and the `flask keys rotate-passphrase` /
 `check-passphrase` commands."""
+import sqlite3
+
 import pytest
 from cryptography.fernet import InvalidToken
 from sqlalchemy import LargeBinary
 
+from app import create_app
 from app.extensions import db as _db
 from app.models import __all__ as ALL_MODELS
 from app import models as models_pkg
@@ -227,3 +230,240 @@ class TestCli:
                 app.config["MASTER_PASSPHRASE"] = OLD
             db.session.expire_all()
             assert _snapshot() == before
+
+
+# --------------------------------------------------------------------------
+# 3.9.2: the rotation must not hold the database's write lock while it computes
+# --------------------------------------------------------------------------
+
+@pytest.fixture
+def file_app(tmp_path):
+    """An app on a database FILE. The lock under test exists between two
+    connections; the suite's in-memory database is one shared connection."""
+    from tests.conftest import TestConfig
+    path = tmp_path / "rotation.db"
+
+    class FileConfig(TestConfig):
+        SQLALCHEMY_DATABASE_URI = f"sqlite:///{path}"
+
+    app = create_app(FileConfig)
+    with app.app_context():
+        app.db_path = str(path)
+        yield app
+        _db.session.remove()
+        _db.engine.dispose()
+
+
+def _seed_light():
+    """Four ciphertexts in four registered columns, cheap to create."""
+    from app.models.user import User
+    root = ca_service.create_root_ca(name="Lock Root", subject_attrs={"CN": "Lock Root"}, key_type="EC",
+                                     key_size=256, validity_days=3650, passphrase=OLD)
+    ldap = LdapSettings(id=1, bind_password_enc=crypto_utils.encrypt_secret("bind-pw", OLD))
+    hook = WebhookSettings(id=1, secret_enc=crypto_utils.encrypt_secret("hook-secret", OLD))
+    user = User(username="lock-totp", role="admin", totp_enabled=True,
+                totp_secret_enc=crypto_utils.encrypt_secret("JBSWY3DPEHPK3PXP", OLD))
+    user.set_password("lock-totp-password")
+    _db.session.add_all([ldap, hook, user])
+    _db.session.commit()
+    return root
+
+
+class _OtherProcess:
+    """What any other process is to the rotation: its own connection, which
+    gives up at once when the database is locked instead of waiting."""
+
+    def __init__(self, path):
+        self.conn = sqlite3.connect(path, timeout=0.05)
+        self.conn.execute("CREATE TABLE IF NOT EXISTS other_process (n INTEGER)")
+        self.conn.commit()
+        self.outcomes = []
+
+    def write(self, sql="INSERT INTO other_process VALUES (1)", params=()):
+        try:
+            self.conn.execute(sql, params)
+            self.conn.commit()
+            self.outcomes.append("written")
+        except sqlite3.OperationalError as exc:
+            self.conn.rollback()
+            self.outcomes.append(str(exc))
+        return self.outcomes[-1]
+
+    def close(self):
+        self.conn.close()
+
+
+@pytest.fixture
+def other(file_app):
+    process = _OtherProcess(file_app.db_path)
+    yield process
+    process.close()
+
+
+def _during_the_plan(monkeypatch, action, at=None):
+    """Run `action()` right before a ciphertext is re-wrapped: before every one,
+    or only before the `at`-th (1-based)."""
+    real = crypto_utils.rewrap
+    calls = []
+
+    def rewrap(blob, old, new):
+        calls.append(1)
+        if at is None or len(calls) == at:
+            action()
+        return real(blob, old, new)
+
+    monkeypatch.setattr(crypto_utils, "rewrap", rewrap)
+    return calls
+
+
+class TestRotationKeepsTheDatabaseWritable:
+    """Until 3.9.1 the first flush came with the query for the second registered
+    column and the write lock stayed until the CLI committed: about a second
+    for each stored key during which the scheduler logged "database is locked"
+    and a request that had to write failed."""
+
+    def test_other_writers_are_never_locked_out_while_keys_are_rewrapped(self, file_app, other, monkeypatch):
+        _seed_light()
+        calls = _during_the_plan(monkeypatch, other.write)
+        stats = passphrase_service.rotate(OLD, NEW)
+        assert len(calls) == 4 and sum(stats.values()) == 4
+        assert other.outcomes == ["written"] * 4
+        # the write itself is the caller's transaction — and only that part holds the lock
+        assert "locked" in other.write()
+        _db.session.commit()
+        assert other.write() == "written"
+
+    def test_a_dry_run_sends_nothing_that_could_take_the_lock(self, file_app, other, monkeypatch):
+        _seed_light()
+        before = _snapshot()
+        calls = _during_the_plan(monkeypatch, other.write)
+        stats = passphrase_service.rotate(OLD, NEW, dry_run=True)
+        assert len(calls) == 4 and sum(stats.values()) == 4
+        # not rolled back yet: a write of the dry run would still hold the lock here
+        assert other.write() == "written"
+        assert other.outcomes == ["written"] * 5
+        _db.session.rollback()
+        _db.session.expire_all()
+        assert _snapshot() == before
+
+    def test_the_cli_dry_run_leaves_the_database_writable_throughout(self, file_app, other, monkeypatch):
+        _seed_light()
+        before = _snapshot()
+        _during_the_plan(monkeypatch, other.write)
+        r = file_app.test_cli_runner().invoke(args=["keys", "rotate-passphrase", "--new-file", "-", "--dry-run"],
+                                              input=NEW + "\n")
+        assert r.exit_code == 0, r.output
+        assert "nothing written" in r.output
+        assert other.outcomes == ["written"] * 4
+        _db.session.expire_all()
+        assert _snapshot() == before
+
+
+class TestRotationAndConcurrentChanges:
+    """The price of not holding the lock: the running app may replace or store
+    a ciphertext between the moment the plan read it and the write. Each of
+    those must end up under the new passphrase with ITS content — never be
+    overwritten with the re-wrap of what was there before, never be left
+    under the old passphrase."""
+
+    def test_a_secret_replaced_meanwhile_keeps_its_new_content(self, file_app, other, monkeypatch):
+        _seed_light()
+        newer = crypto_utils.encrypt_secret("bind-pw-changed-meanwhile", OLD)
+        # the LDAP password is the 2nd ciphertext of the plan; replace it while the 3rd is computed
+        _during_the_plan(monkeypatch, lambda: other.write(
+            "UPDATE ldap_settings SET bind_password_enc = ? WHERE id = 1", (newer,)), at=3)
+        info = {}
+        stats = passphrase_service.rotate(OLD, NEW, info=info)
+        _db.session.commit()
+        assert other.outcomes == ["written"]
+        assert info == {"late": 1}
+        assert stats["ldap_settings.bind_password_enc"] == 1 and sum(stats.values()) == 4
+        blob = _db.session.get(LdapSettings, 1).bind_password_enc
+        assert crypto_utils.decrypt_secret(blob, NEW) == "bind-pw-changed-meanwhile"
+        assert [e["ok"] for e in passphrase_service.check(NEW) if e["rows"]] == [True] * 4
+
+    def test_a_secret_stored_meanwhile_is_rewrapped_too(self, file_app, other, monkeypatch):
+        from app.models.user import User
+        _seed_light()
+        _db.session.delete(_db.session.get(WebhookSettings, 1))
+        late_user = User(username="enrols-during-rotation", role="admin")
+        late_user.set_password("enrols-during-rotation")
+        _db.session.add(late_user)
+        _db.session.commit()
+        user_id = late_user.id
+        # no webhook secret and one TOTP secret when the plan reads them; both appear afterwards
+        hook_secret = crypto_utils.encrypt_secret("hook-stored-meanwhile", OLD)
+        totp_secret = crypto_utils.encrypt_secret("GEZDGNBVGY3TQOJQ", OLD)
+
+        def app_stores_secrets():
+            other.write("INSERT INTO webhook_settings (id, enabled, url, secret_enc, events, timeout_seconds, updated_at) "
+                        "VALUES (1, 0, '', ?, '', 5, '2026-12-31 00:00:00')", (hook_secret,))
+            other.write("UPDATE users SET totp_secret_enc = ? WHERE id = ?", (totp_secret, user_id))
+
+        _during_the_plan(monkeypatch, app_stores_secrets, at=3)     # the last ciphertext of the plan
+        info = {}
+        stats = passphrase_service.rotate(OLD, NEW, info=info)
+        _db.session.commit()
+        assert other.outcomes == ["written", "written"]
+        assert info == {"late": 2}
+        assert stats["webhook_settings.secret_enc"] == 1 and stats["users.totp_secret_enc"] == 2
+        assert crypto_utils.decrypt_secret(_db.session.get(WebhookSettings, 1).secret_enc, NEW) == "hook-stored-meanwhile"
+        assert crypto_utils.decrypt_secret(_db.session.get(User, user_id).totp_secret_enc, NEW) == "GEZDGNBVGY3TQOJQ"
+        # nothing anywhere is left under the old passphrase
+        for model, column_attr, column, _kind in passphrase_service.registered():
+            for _row_id, blob in passphrase_service._ciphertexts(model, column_attr):
+                assert crypto_utils.can_decrypt(blob, NEW), (model.__tablename__, column)
+
+    def test_a_row_that_disappeared_meanwhile_is_skipped(self, file_app, other, monkeypatch):
+        _seed_light()
+        _during_the_plan(monkeypatch, lambda: other.write("DELETE FROM ldap_settings"), at=3)
+        info = {}
+        stats = passphrase_service.rotate(OLD, NEW, info=info)
+        _db.session.commit()
+        assert info == {"late": 0}
+        assert stats["ldap_settings.bind_password_enc"] == 0 and sum(stats.values()) == 3
+        assert LdapSettings.query.count() == 0
+        assert [e["ok"] for e in passphrase_service.check(NEW) if e["rows"]] == [True] * 3
+
+    def test_a_late_ciphertext_that_does_not_open_aborts_and_changes_nothing(self, file_app, other, monkeypatch):
+        root = _seed_light()
+        foreign = crypto_utils.encrypt_secret("not-ours", "some-other-passphrase")
+        _during_the_plan(monkeypatch, lambda: other.write(
+            "UPDATE ldap_settings SET bind_password_enc = ? WHERE id = 1", (foreign,)), at=3)
+        with pytest.raises(passphrase_service.PassphraseError, match="nothing was changed"):
+            passphrase_service.rotate(OLD, NEW)
+        # rolled back by the service: the lock is free and every other blob is as it was
+        assert other.write() == "written"
+        _db.session.expire_all()
+        assert crypto_utils.decrypt_private_key(_db.session.get(CertificateAuthority, root.id).private_key_enc, OLD)
+        assert crypto_utils.decrypt_secret(_db.session.get(WebhookSettings, 1).secret_enc, OLD) == "hook-secret"
+        assert _db.session.get(LdapSettings, 1).bind_password_enc == foreign
+
+    def test_the_cli_reports_and_audits_what_changed_meanwhile(self, file_app, other, monkeypatch):
+        _seed_light()
+        newer = crypto_utils.encrypt_secret("hook-changed-meanwhile", OLD)
+        _during_the_plan(monkeypatch, lambda: other.write(
+            "UPDATE webhook_settings SET secret_enc = ? WHERE id = 1", (newer,)), at=4)
+        r = file_app.test_cli_runner().invoke(args=["keys", "rotate-passphrase", "--new-file", "-", "--yes"],
+                                              input=NEW + "\n")
+        assert r.exit_code == 0, r.output
+        assert "Rotated:" in r.output
+        assert "Note: 1 of them were stored or replaced by the running app" in r.output
+        row = AuditLog.query.filter_by(action="rotate_passphrase").one()
+        assert '"changed_meanwhile": 1' in row.details
+        _db.session.expire_all()
+        assert crypto_utils.decrypt_secret(_db.session.get(WebhookSettings, 1).secret_enc, NEW) == "hook-changed-meanwhile"
+        # and the common case says nothing of the kind
+        assert other.write() == "written"
+
+    def test_an_undisturbed_run_reports_nothing_late(self, app, db):
+        with app.app_context():
+            _seed_everything()
+            info = {}
+            passphrase_service.rotate(OLD, NEW, info=info)
+            db.session.commit()
+            assert info == {"late": 0}
+            r = app.test_cli_runner().invoke(args=["keys", "rotate-passphrase", "--new-file", "-", "--yes"],
+                                             input="yet-another-new-passphrase\n")
+            # the running config still holds OLD, so this second run is refused — and says so, not "Note:"
+            assert r.exit_code != 0 and "Note:" not in r.output

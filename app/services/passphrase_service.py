@@ -7,18 +7,40 @@ they live — `ENCRYPTED_COLUMNS`. A feature that adds a new `*_enc` column
 must register it here; `tests/test_passphrase_rotation.py` fails otherwise.
 
 `rotate()` verifies the current passphrase against one blob per column
-before touching anything, re-wraps every blob with a fresh salt, verifies
-each new blob decrypts, and leaves the session flushed but uncommitted so
-the caller (the CLI) can commit together with its audit row — or roll back
-for a dry run. HSM-backed and certificate-only CAs hold the empty-bytes
+before touching anything and then works in two steps, so that the database
+stays writable for everybody else during the slow part (3.9.2):
+
+1. *Plan* — every ciphertext is read as a plain value, re-wrapped with a
+   fresh salt and verified, all in memory. This is the long part (four PBKDF2
+   runs for each blob, about a second) and it holds no database lock.
+2. *Apply* — one short transaction. Every planned blob is written with a
+   compare-and-swap on the ciphertext it was computed from; then every
+   registered column is read once more, and whatever is not this run's own
+   output — a key the running application replaced or stored while the plan
+   was being computed — is re-wrapped on the spot. The first UPDATE takes
+   SQLite's write lock, so nothing can change behind that second read.
+
+Until 3.9.1 the rows were modified through the ORM while the loop was still
+computing: the query for the next registered column flushed them, which
+opened the write transaction after the first column and kept every other
+writer out — the scheduler's lease, a request that issues a certificate —
+for the rest of the run (`database is locked`), a dry run included.
+
+The session is left flushed but uncommitted so the caller (the CLI) can
+commit together with its audit row. A dry run stops after the plan and
+never writes. HSM-backed and certificate-only CAs hold the empty-bytes
 sentinel and are skipped; NULL columns are skipped.
 """
 import importlib
+import logging
 
 from cryptography.fernet import InvalidToken
+from sqlalchemy import update
 
 from ..extensions import db
 from . import crypto_utils
+
+log = logging.getLogger(__name__)
 
 # (module, class, column, kind) — kind is documentation only; both kinds
 # share the wrapping format.
@@ -46,8 +68,16 @@ def registered():
         yield model, getattr(model, column), column, kind
 
 
-def _rows_with_ciphertext(model, column_attr):
-    return model.query.filter(column_attr.isnot(None), column_attr != b"").order_by(model.id).all()
+def _ciphertexts(model, column_attr):
+    """[(row id, ciphertext)] of the rows that hold any, oldest first.
+
+    Plain values, not model instances: nothing is added to the session, so
+    reading can never lead to a flush — and with it a write transaction.
+    """
+    rows = (db.session.query(model.id, column_attr)
+            .filter(column_attr.isnot(None), column_attr != b"")
+            .order_by(model.id).all())
+    return [(row_id, bytes(blob)) for row_id, blob in rows]
 
 
 def check(passphrase):
@@ -58,10 +88,10 @@ def check(passphrase):
     """
     report = []
     for model, column_attr, column, kind in registered():
-        rows = _rows_with_ciphertext(model, column_attr)
+        rows = _ciphertexts(model, column_attr)
         ok = None
         if rows:
-            ok = crypto_utils.can_decrypt(getattr(rows[0], column), passphrase)
+            ok = crypto_utils.can_decrypt(rows[0][1], passphrase)
         report.append({"table": model.__tablename__, "column": column, "kind": kind,
                        "rows": len(rows), "ok": ok})
     return report
@@ -81,39 +111,99 @@ def validate_new_passphrase(new, current):
     return text
 
 
-def rotate(current, new):
+def _rewrapped(blob, current, new, where):
+    """`blob` under the new passphrase, verified to carry the same payload."""
+    new_blob = crypto_utils.rewrap(blob, current, new)
+    if crypto_utils.decrypt_payload(new_blob, new) != crypto_utils.decrypt_payload(blob, current):
+        raise RuntimeError(f"Verification of the re-wrapped {where} failed.")
+    return new_blob
+
+
+def _apply(plan, current, new, stats):
+    """Write `plan` inside the caller's transaction.
+
+    Returns how many ciphertexts were re-wrapped late, because they were
+    changed or stored after the plan had read them.
+    """
+    written = {}
+    for model, column, row_id, old_blob, new_blob in plan:
+        table = model.__table__
+        # Compare-and-swap: only the ciphertext the plan was computed from is
+        # replaced. A row that has changed since is left for the pass below.
+        result = db.session.execute(
+            update(table)
+            .where(table.c.id == row_id, table.c[column] == old_blob)
+            .values({column: new_blob}))
+        if result.rowcount == 1:
+            written[(table.name, column, row_id)] = new_blob
+            stats[f"{table.name}.{column}"] += 1
+
+    # The first UPDATE above took the write lock (SQLite allows one writer),
+    # so from here on nobody else can store or replace a ciphertext. Whatever
+    # is in a registered column now and is not this run's own output was
+    # written by the running application, under the current passphrase, while
+    # the plan was being computed.
+    late = 0
+    for model, column_attr, column, _kind in registered():
+        table = model.__table__
+        name = f"{table.name}.{column}"
+        for row_id, blob in _ciphertexts(model, column_attr):
+            if written.get((table.name, column, row_id)) == blob:
+                continue
+            new_blob = _rewrapped(blob, current, new, f"{name} row {row_id}")
+            db.session.execute(update(table).where(table.c.id == row_id).values({column: new_blob}))
+            stats[name] += 1
+            late += 1
+
+    # The statements above went around the ORM: forget what the session has
+    # loaded so that nobody reads a ciphertext from before the rotation.
+    db.session.expire_all()
+    return late
+
+
+def rotate(current, new, dry_run=False, info=None):
     """Re-wrap every registered ciphertext from `current` to `new`.
 
     Flushes, does NOT commit: the caller commits (with its audit row) or
     rolls back. Raises PassphraseError before any write if `current` fails
     to decrypt a column; any later failure rolls the session back and
     re-raises, so the database is never left half-rotated.
+
+    With `dry_run` everything is re-wrapped and verified in memory and nothing
+    is written — no statement that could take a write lock is sent at all.
+    `info`, when given, is a dict that receives `late`: the number of
+    ciphertexts that changed, or were stored, while the plan was computed.
+
     Returns {table.column: rows re-wrapped}.
     """
     # 1. Cheap gate: the current passphrase must open one blob per column
     #    that has any. Catches a wrong MASTER_PASSPHRASE before the long loop.
     for model, column_attr, column, kind in registered():
-        rows = _rows_with_ciphertext(model, column_attr)
-        if rows and not crypto_utils.can_decrypt(getattr(rows[0], column), current):
+        first = (db.session.query(column_attr)
+                 .filter(column_attr.isnot(None), column_attr != b"")
+                 .order_by(model.id).first())
+        if first is not None and not crypto_utils.can_decrypt(bytes(first[0]), current):
             raise PassphraseError(
                 f"The current passphrase does not decrypt {model.__tablename__}.{column} "
                 "— refusing to rotate (is MASTER_PASSPHRASE the one the database was written with?).")
 
-    # 2. Re-wrap everything in one transaction; verify each new blob.
     stats = {}
+    late = 0
     try:
+        # 2. Plan: the slow part, in memory, without a database lock.
+        plan = []
         for model, column_attr, column, kind in registered():
-            count = 0
-            for row in _rows_with_ciphertext(model, column_attr):
-                old_blob = getattr(row, column)
-                new_blob = crypto_utils.rewrap(old_blob, current, new)
-                if crypto_utils.decrypt_payload(new_blob, new) != crypto_utils.decrypt_payload(old_blob, current):
-                    raise RuntimeError(f"Verification of the re-wrapped {model.__tablename__}.{column} "
-                                       f"row {row.id} failed.")
-                setattr(row, column, new_blob)
-                count += 1
-            stats[f"{model.__tablename__}.{column}"] = count
-        db.session.flush()
+            name = f"{model.__tablename__}.{column}"
+            stats[name] = 0
+            for row_id, old_blob in _ciphertexts(model, column_attr):
+                new_blob = _rewrapped(old_blob, current, new, f"{name} row {row_id}")
+                plan.append((model, column, row_id, old_blob, new_blob))
+        if dry_run:
+            for model, column, *_rest in plan:
+                stats[f"{model.__tablename__}.{column}"] += 1
+        else:
+            # 3. Apply: one short transaction, left open for the caller.
+            late = _apply(plan, current, new, stats)
     except InvalidToken as exc:
         db.session.rollback()
         raise PassphraseError("A ciphertext could not be decrypted with the current passphrase; "
@@ -121,4 +211,9 @@ def rotate(current, new):
     except Exception:
         db.session.rollback()
         raise
+    if late:
+        log.warning("Passphrase rotation: %d ciphertext(s) changed or were stored while the rotation "
+                    "was computing; they were re-wrapped as well.", late)
+    if info is not None:
+        info["late"] = late
     return stats

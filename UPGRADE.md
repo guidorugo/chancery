@@ -220,7 +220,9 @@ docker compose exec -u app app flask keys check-passphrase
 ```
 
 The full walk-through, including the `--dry-run` preview, is in the README under
-*Rotating the master passphrase*.
+*Rotating the master passphrase*. From 3.9.2 the application stays usable while
+the command computes (about a second for each stored key); older versions kept
+the database write-locked for most of that time.
 
 ## Rollback
 
