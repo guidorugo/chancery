@@ -482,15 +482,20 @@ def crl_refresh(refresh_all):
 
     Cron this (e.g. daily) to keep published CRLs fresh without a built-in
     scheduler; --all forces regeneration regardless of expiry.
+
+    A CA whose CRL cannot be signed (its key does not decrypt, the HSM does
+    not answer) is reported and the command goes on with the next one; it
+    then ends with exit code 1.
     """
     from datetime import datetime, timezone
     from cryptography import x509
+    from cryptography.fernet import InvalidToken
     from .models.ca import CertificateAuthority
     from .services import crl_service
 
     secret = current_app.config["MASTER_PASSPHRASE"]
     now = datetime.now(timezone.utc)
-    refreshed = 0
+    refreshed = failed = 0
     for ca in CertificateAuthority.query.filter_by(is_revoked=False).all():
         if not ca.has_signing_key or ca.approval_status == "pending":
             continue
@@ -508,12 +513,29 @@ def crl_refresh(refresh_all):
                 # the stored CRL is the one another process has just published
                 click.echo(f"Skipped [{ca.id}] {ca.name}: another process regenerated its CRL at the same time")
                 continue
+            except Exception as exc:
+                # One CA that cannot sign must not leave the CAs after it with a
+                # stale CRL (until 3.10.0 the command ended here, with a traceback).
+                db.session.rollback()
+                ca_id, name = ca.id, ca.name
+                if isinstance(exc, InvalidToken):
+                    reason = "its private key could not be decrypted with the running MASTER_PASSPHRASE"
+                else:
+                    reason = f"{type(exc).__name__}: {exc}".rstrip(": ")
+                failed += 1
+                _cli_audit("crl_refresh_failed", "ca", ca_id,
+                           {"trigger": "cli", "all": refresh_all, "error": reason[:200]})
+                db.session.commit()
+                click.echo(f"FAILED [{ca_id}] {name}: {reason}", err=True)
+                continue
             _cli_audit("crl_refreshed", "ca", ca.id,
                        {"trigger": "cli", "all": refresh_all, "crl_number": ca.crl_number})
             db.session.commit()
             refreshed += 1
             click.echo(f"Refreshed CRL for [{ca.id}] {ca.name}")
     click.echo(f"Done. {refreshed} CRL(s) refreshed.")
+    if failed:
+        raise click.ClickException(f"{failed} CRL(s) could not be regenerated; they are listed above as FAILED.")
 
 
 scheduler_cli = AppGroup("scheduler", help="Background scheduler (2.17.0, F8).")

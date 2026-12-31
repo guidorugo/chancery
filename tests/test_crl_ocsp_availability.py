@@ -1,11 +1,14 @@
 """PKI-1 (configurable CRL validity + `flask crl refresh`) and PKI-2 (OCSP
 response cache that never serves a revoked cert GOOD)."""
 
+import json
+
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.x509 import ocsp
 
-from app.services import ca_service, cert_service, crl_service, ocsp_service
+from app.services import ca_service, cert_service, crl_service, crypto_utils, ocsp_service
+from app.models.audit_log import AuditLog
 from app.models.ca import CertificateAuthority
 
 
@@ -55,6 +58,57 @@ def test_crl_refresh_cli_skips_fresh(app, db):
     assert result.exit_code == 0
     with app.app_context():
         assert db.session.get(CertificateAuthority, cid).crl_number == before
+
+
+def test_crl_refresh_cli_goes_on_after_a_ca_whose_key_does_not_decrypt(app, db):
+    """One CA that cannot sign must not leave the CAs after it with a stale CRL.
+    Until 3.10.0 the command ended at that CA with a traceback."""
+    with app.app_context():
+        first, broken, last = _ca("CRLCliFirst"), _ca("CRLCliBroken"), _ca("CRLCliLast")
+        ids = (first.id, broken.id, last.id)
+        before = {i: db.session.get(CertificateAuthority, i).crl_number for i in ids}
+        broken.private_key_enc = crypto_utils.rewrap(bytes(broken.private_key_enc), "test-passphrase",
+                                                     "the-passphrase-of-an-earlier-day")
+        db.session.commit()
+    result = app.test_cli_runner().invoke(args=["crl", "refresh", "--all"])
+    assert result.exit_code == 1
+    assert f"Refreshed CRL for [{ids[0]}] CRLCliFirst" in result.output
+    assert (f"FAILED [{ids[1]}] CRLCliBroken: its private key could not be decrypted with the running "
+            "MASTER_PASSPHRASE") in result.output
+    assert f"Refreshed CRL for [{ids[2]}] CRLCliLast" in result.output
+    assert "Done. 2 CRL(s) refreshed." in result.output
+    assert "Error: 1 CRL(s) could not be regenerated" in result.output
+    assert "Traceback" not in result.output and result.exception.__class__ is SystemExit
+    with app.app_context():
+        after = {i: db.session.get(CertificateAuthority, i).crl_number for i in ids}
+        assert after == {ids[0]: before[ids[0]] + 1, ids[1]: before[ids[1]], ids[2]: before[ids[2]] + 1}
+        row = AuditLog.query.filter_by(action="crl_refresh_failed").one()
+        assert (row.username, row.target_id, row.ip_address) == ("cli", ids[1], "local")
+        details = json.loads(row.details)
+        assert details["trigger"] == "cli" and details["all"] is True
+        assert "could not be decrypted" in details["error"]
+        assert {r.target_id for r in AuditLog.query.filter_by(action="crl_refreshed")} == {ids[0], ids[2]}
+
+
+def test_crl_refresh_cli_names_any_other_failure_and_goes_on(app, db, monkeypatch):
+    with app.app_context():
+        first, second = _ca("CRLCliTokenGone"), _ca("CRLCliFine")
+        ids = (first.id, second.id)
+    real = crl_service.generate_crl
+
+    def generate(ca, passphrase, **kwargs):
+        if ca.id == ids[0]:
+            raise RuntimeError("the token is not present")
+        return real(ca, passphrase, **kwargs)
+
+    monkeypatch.setattr(crl_service, "generate_crl", generate)
+    result = app.test_cli_runner().invoke(args=["crl", "refresh", "--all"])
+    assert result.exit_code == 1
+    assert f"FAILED [{ids[0]}] CRLCliTokenGone: RuntimeError: the token is not present" in result.output
+    assert f"Refreshed CRL for [{ids[1]}] CRLCliFine" in result.output
+    # the stale-only run reports it the same way: the first CA's CRL is still fresh, so nothing fails
+    result = app.test_cli_runner().invoke(args=["crl", "refresh"])
+    assert result.exit_code == 0 and "FAILED" not in result.output
 
 
 # ---- PKI-2 ----------------------------------------------------------------
