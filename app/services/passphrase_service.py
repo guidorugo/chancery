@@ -7,18 +7,26 @@ they live — `ENCRYPTED_COLUMNS`. A feature that adds a new `*_enc` column
 must register it here; `tests/test_passphrase_rotation.py` fails otherwise.
 
 `rotate()` verifies the current passphrase against one blob per column
-before touching anything and then works in two steps, so that the database
+before touching anything and then works in three steps, so that the database
 stays writable for everybody else during the slow part (3.9.2):
 
 1. *Plan* — every ciphertext is read as a plain value, re-wrapped with a
    fresh salt and verified, all in memory. This is the long part (four PBKDF2
    runs for each blob, about a second) and it holds no database lock.
-2. *Apply* — one short transaction. Every planned blob is written with a
+2. *Catch up* — the running application may have stored or replaced a
+   ciphertext while step 1 was computing. The columns are read again and
+   whatever the plan does not cover is planned too, still without a lock,
+   until a pass finds nothing new (at most `CATCH_UP_ROUNDS` passes; each is
+   as short as the handful of keys stored during the one before).
+3. *Apply* — one short transaction. Every planned blob is written with a
    compare-and-swap on the ciphertext it was computed from; then every
    registered column is read once more, and whatever is not this run's own
-   output — a key the running application replaced or stored while the plan
-   was being computed — is re-wrapped on the spot. The first UPDATE takes
-   SQLite's write lock, so nothing can change behind that second read.
+   output — stored in the instant between the last look and the lock — is
+   re-wrapped on the spot. The first UPDATE takes SQLite's write lock, so
+   nothing can change behind that last read.
+
+Step 2 is what keeps step 3 short: re-wrapping under the lock costs the same
+second for each ciphertext, and SQLite's other writers give up after five.
 
 Until 3.9.1 the rows were modified through the ORM while the loop was still
 computing: the query for the next registered column flushed them, which
@@ -55,6 +63,12 @@ ENCRYPTED_COLUMNS = (
 )
 
 MIN_NEW_PASSPHRASE_LEN = 12
+
+# How often the plan is brought up to date before the write (see the module
+# docstring). A pass finds only what was stored during the pass before, so this
+# converges after one or two unless the application stores keys faster than one
+# a second; whatever is left then is re-wrapped under the lock, as before.
+CATCH_UP_ROUNDS = 5
 
 
 class PassphraseError(ValueError):
@@ -119,14 +133,37 @@ def _rewrapped(blob, current, new, where):
     return new_blob
 
 
+def _plan(plan, current, new):
+    """Bring `plan` up to date with what the registered columns hold now.
+
+    `plan` maps ("table.column", row id) to (model, column, row id, the
+    ciphertext that was read, its re-wrap). A stored ciphertext is covered
+    when the plan was computed from exactly those bytes; one that is new, or
+    that has been replaced since, is planned (again). A column is read when
+    its turn comes, as plain values, and the work happens in memory: no
+    database lock. Returns how many entries were added or redone.
+    """
+    planned = 0
+    for model, column_attr, column, _kind in registered():
+        name = f"{model.__tablename__}.{column}"
+        for row_id, blob in _ciphertexts(model, column_attr):
+            entry = plan.get((name, row_id))
+            if entry is not None and entry[3] == blob:
+                continue
+            new_blob = _rewrapped(blob, current, new, f"{name} row {row_id}")
+            plan[(name, row_id)] = (model, column, row_id, blob, new_blob)
+            planned += 1
+    return planned
+
+
 def _apply(plan, current, new, stats):
     """Write `plan` inside the caller's transaction.
 
-    Returns how many ciphertexts were re-wrapped late, because they were
-    changed or stored after the plan had read them.
+    Returns how many ciphertexts had to be re-wrapped here, under the lock,
+    because they were changed or stored after the plan last read them.
     """
     written = {}
-    for model, column, row_id, old_blob, new_blob in plan:
+    for model, column, row_id, old_blob, new_blob in plan.values():
         table = model.__table__
         # Compare-and-swap: only the ciphertext the plan was computed from is
         # replaced. A row that has changed since is left for the pass below.
@@ -141,8 +178,8 @@ def _apply(plan, current, new, stats):
     # The first UPDATE above took the write lock (SQLite allows one writer),
     # so from here on nobody else can store or replace a ciphertext. Whatever
     # is in a registered column now and is not this run's own output was
-    # written by the running application, under the current passphrase, while
-    # the plan was being computed.
+    # written by the running application, under the current passphrase, after
+    # the plan last looked.
     late = 0
     for model, column_attr, column, _kind in registered():
         table = model.__table__
@@ -172,7 +209,8 @@ def rotate(current, new, dry_run=False, info=None):
     With `dry_run` everything is re-wrapped and verified in memory and nothing
     is written — no statement that could take a write lock is sent at all.
     `info`, when given, is a dict that receives `late`: the number of
-    ciphertexts that changed, or were stored, while the plan was computed.
+    ciphertexts that changed, or were stored, while the command was computing
+    (caught up with before the write, or re-wrapped during it).
 
     Returns {table.column: rows re-wrapped}.
     """
@@ -187,23 +225,25 @@ def rotate(current, new, dry_run=False, info=None):
                 f"The current passphrase does not decrypt {model.__tablename__}.{column} "
                 "— refusing to rotate (is MASTER_PASSPHRASE the one the database was written with?).")
 
-    stats = {}
+    stats = {f"{model.__tablename__}.{column}": 0 for model, _attr, column, _kind in registered()}
     late = 0
     try:
         # 2. Plan: the slow part, in memory, without a database lock.
-        plan = []
-        for model, column_attr, column, kind in registered():
-            name = f"{model.__tablename__}.{column}"
-            stats[name] = 0
-            for row_id, old_blob in _ciphertexts(model, column_attr):
-                new_blob = _rewrapped(old_blob, current, new, f"{name} row {row_id}")
-                plan.append((model, column, row_id, old_blob, new_blob))
+        plan = {}
+        _plan(plan, current, new)
         if dry_run:
-            for model, column, *_rest in plan:
-                stats[f"{model.__tablename__}.{column}"] += 1
+            for name, _row_id in plan:
+                stats[name] += 1
         else:
-            # 3. Apply: one short transaction, left open for the caller.
-            late = _apply(plan, current, new, stats)
+            # 3. Catch up with what the application stored or replaced
+            #    meanwhile — still no lock, and seconds where step 2 took minutes.
+            for _round in range(CATCH_UP_ROUNDS):
+                more = _plan(plan, current, new)
+                if not more:
+                    break
+                late += more
+            # 4. Apply: one short transaction, left open for the caller.
+            late += _apply(plan, current, new, stats)
     except InvalidToken as exc:
         db.session.rollback()
         raise PassphraseError("A ciphertext could not be decrypted with the current passphrase; "

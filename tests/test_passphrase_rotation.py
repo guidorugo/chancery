@@ -359,12 +359,116 @@ class TestRotationKeepsTheDatabaseWritable:
         assert _snapshot() == before
 
 
+def _at_the_lock(monkeypatch, action=None):
+    """Wrap the write step: run `action()` right before it — after the last
+    look at the database, before the lock — and record how many ciphertexts
+    were re-wrapped before and during it."""
+    real_rewrap, real_apply = crypto_utils.rewrap, passphrase_service._apply
+    seen = {"rewraps": 0}
+
+    def rewrap(blob, old, new):
+        seen["rewraps"] += 1
+        return real_rewrap(blob, old, new)
+
+    def apply(plan, current, new, stats):
+        seen["before_the_lock"] = seen["rewraps"]
+        if action is not None:
+            action()
+        late = real_apply(plan, current, new, stats)
+        seen["under_the_lock"] = seen["rewraps"] - seen["before_the_lock"]
+        return late
+
+    monkeypatch.setattr(crypto_utils, "rewrap", rewrap)
+    monkeypatch.setattr(passphrase_service, "_apply", apply)
+    return seen
+
+
 class TestRotationAndConcurrentChanges:
     """The price of not holding the lock: the running app may replace or store
     a ciphertext between the moment the plan read it and the write. Each of
     those must end up under the new passphrase with ITS content — never be
     overwritten with the re-wrap of what was there before, never be left
     under the old passphrase."""
+
+    def test_what_changed_while_computing_is_caught_up_with_before_the_lock(self, file_app, other, monkeypatch):
+        """Re-wrapping costs about a second for each ciphertext. Done inside the
+        write transaction that is a second of `database is locked` each for
+        everybody else, so it has to happen before the lock is taken."""
+        _seed_light()
+        seen = _at_the_lock(monkeypatch, other.write)       # wraps crypto_utils.rewrap first ...
+        newer = crypto_utils.encrypt_secret("bind-pw-changed-meanwhile", OLD)
+        _during_the_plan(monkeypatch, lambda: other.write(  # ... and this one wraps that
+            "UPDATE ldap_settings SET bind_password_enc = ? WHERE id = 1", (newer,)), at=3)
+        info = {}
+        stats = passphrase_service.rotate(OLD, NEW, info=info)
+        _db.session.commit()
+        # the replacement and a write right before the lock both went through
+        assert other.outcomes == ["written", "written"]
+        # five re-wraps (four ciphertexts and the replaced one), every one of them before the lock
+        assert seen == {"rewraps": 5, "before_the_lock": 5, "under_the_lock": 0}
+        assert info == {"late": 1} and sum(stats.values()) == 4
+        assert crypto_utils.decrypt_secret(_db.session.get(LdapSettings, 1).bind_password_enc, NEW) \
+            == "bind-pw-changed-meanwhile"
+
+    def test_a_secret_replaced_in_the_last_instant_is_rewrapped_under_the_lock(self, file_app, other, monkeypatch):
+        """Between the last look and the lock there is always an instant; the
+        compare-and-swap and the read under the lock are what cover it."""
+        _seed_light()
+        newer = crypto_utils.encrypt_secret("bind-pw-changed-at-the-last-instant", OLD)
+        seen = _at_the_lock(monkeypatch, lambda: other.write(
+            "UPDATE ldap_settings SET bind_password_enc = ? WHERE id = 1", (newer,)))
+        info = {}
+        stats = passphrase_service.rotate(OLD, NEW, info=info)
+        _db.session.commit()
+        assert other.outcomes == ["written"]
+        assert seen == {"rewraps": 5, "before_the_lock": 4, "under_the_lock": 1}
+        assert info == {"late": 1}
+        assert stats["ldap_settings.bind_password_enc"] == 1 and sum(stats.values()) == 4
+        assert crypto_utils.decrypt_secret(_db.session.get(LdapSettings, 1).bind_password_enc, NEW) \
+            == "bind-pw-changed-at-the-last-instant"
+        assert [e["ok"] for e in passphrase_service.check(NEW) if e["rows"]] == [True] * 4
+
+    def test_a_secret_stored_in_the_last_instant_is_rewrapped_under_the_lock(self, file_app, other, monkeypatch):
+        _seed_light()
+        _db.session.delete(_db.session.get(WebhookSettings, 1))
+        _db.session.commit()
+        hook_secret = crypto_utils.encrypt_secret("hook-stored-at-the-last-instant", OLD)
+        seen = _at_the_lock(monkeypatch, lambda: other.write(
+            "INSERT INTO webhook_settings (id, enabled, url, secret_enc, events, timeout_seconds, updated_at) "
+            "VALUES (1, 0, '', ?, '', 5, '2026-12-31 00:00:00')", (hook_secret,)))
+        info = {}
+        stats = passphrase_service.rotate(OLD, NEW, info=info)
+        _db.session.commit()
+        assert other.outcomes == ["written"]
+        assert seen["under_the_lock"] == 1 and info == {"late": 1}
+        assert stats["webhook_settings.secret_enc"] == 1
+        assert crypto_utils.decrypt_secret(_db.session.get(WebhookSettings, 1).secret_enc, NEW) \
+            == "hook-stored-at-the-last-instant"
+
+    def test_an_app_that_never_stops_storing_cannot_keep_the_command_from_finishing(self, file_app, other, monkeypatch):
+        """Catching up is bounded: after CATCH_UP_ROUNDS passes the write goes
+        ahead and the lock settles what is left."""
+        _seed_light()
+        versions = []
+
+        def replace_again():
+            versions.append(crypto_utils.encrypt_secret(f"bind-pw-{len(versions)}", OLD))
+            other.write("UPDATE ldap_settings SET bind_password_enc = ? WHERE id = 1", (versions[-1],))
+
+        seen = _at_the_lock(monkeypatch)
+        _during_the_plan(monkeypatch, replace_again)        # before EVERY re-wrap, whoever asks for it
+        info = {}
+        stats = passphrase_service.rotate(OLD, NEW, info=info)
+        _db.session.commit()
+        rounds = passphrase_service.CATCH_UP_ROUNDS
+        # four in the first pass, one in each catch-up pass, and the last one under the lock
+        assert seen == {"rewraps": 4 + rounds + 1, "before_the_lock": 4 + rounds, "under_the_lock": 1}
+        assert info == {"late": rounds + 1} and sum(stats.values()) == 4
+        # every replacement went through except the one attempted while the lock was held
+        assert other.outcomes[:-1] == ["written"] * (4 + rounds) and "locked" in other.outcomes[-1]
+        stored = _db.session.get(LdapSettings, 1).bind_password_enc
+        assert crypto_utils.decrypt_secret(stored, NEW) == f"bind-pw-{len(versions) - 2}"
+        assert [e["ok"] for e in passphrase_service.check(NEW) if e["rows"]] == [True] * 4
 
     def test_a_secret_replaced_meanwhile_keeps_its_new_content(self, file_app, other, monkeypatch):
         _seed_light()
@@ -430,9 +534,11 @@ class TestRotationAndConcurrentChanges:
         foreign = crypto_utils.encrypt_secret("not-ours", "some-other-passphrase")
         _during_the_plan(monkeypatch, lambda: other.write(
             "UPDATE ldap_settings SET bind_password_enc = ? WHERE id = 1", (foreign,)), at=3)
+        seen = _at_the_lock(monkeypatch)
         with pytest.raises(passphrase_service.PassphraseError, match="nothing was changed"):
             passphrase_service.rotate(OLD, NEW)
-        # rolled back by the service: the lock is free and every other blob is as it was
+        assert "before_the_lock" not in seen        # found while catching up: the write never started
+        # the lock is free and every other blob is as it was
         assert other.write() == "written"
         _db.session.expire_all()
         assert crypto_utils.decrypt_private_key(_db.session.get(CertificateAuthority, root.id).private_key_enc, OLD)
