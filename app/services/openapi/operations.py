@@ -338,7 +338,8 @@ _add(
     op("ca.download:POST", tag="Certificate Authorities", role="admin", summary="Export the CA private key or PKCS#12 bundle (returns private-key material)",
        description="`format=key` returns the unencrypted private key (PEM, PKCS#8); `format=pkcs12` a bundle of "
                    "certificate, key and parent chain protected with `password`. Refused for certificate-only and "
-                   "HSM-backed CAs (the key is not exportable). `pem`/`chain` also work over POST." + KEY_MATERIAL_NOTE,
+                   "HSM-backed CAs (the key is not exportable); `pkcs12` is not available for an ML-DSA key (use "
+                   "`key`). `pem`/`chain` also work over POST." + KEY_MATERIAL_NOTE,
        body=[field("format", "What to export.", enum=("key", "pkcs12", "pem", "chain"), default="pem"),
              secret_field("password", "pkcs12: export password (required, non-empty)."),
              int_field("via", "chain: alternate CA certificate id to build the chain through.")],
@@ -472,7 +473,8 @@ _add(
 
     op("certificates.download:POST", tag="Certificates", role="any", summary="Export a PKCS#12 bundle (returns private-key material)",
        description="`format=pkcs12` bundles certificate, escrowed private key and chain under `password`; only a "
-                   "certificate with an escrowed key can be exported this way. The other formats also work over POST."
+                   "certificate with an escrowed key can be exported this way, and not one with an ML-DSA or ML-KEM "
+                   "key (use `download-key`). The other formats also work over POST."
                    + KEY_MATERIAL_NOTE,
        body=[field("format", "Encoding / bundle.", enum=("pkcs12", "pem", "der", "fullchain", "chain"), default="pem"),
              secret_field("password", "pkcs12: export password."),

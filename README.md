@@ -604,7 +604,7 @@ curl -u admin:PASSWORD "http://localhost:5000/certificates/?status=expiring&page
 | POST | `/ca/<ca_id>/acme/eab` | Issue an external account binding key (`name` optional); the MAC key is returned once |
 | POST | `/ca/<ca_id>/acme/eab/<key_id>/revoke` | Revoke an unused EAB key |
 | POST | `/ca/<ca_id>/profiles` | Per-CA profile allow-list: repeat `allowed_profiles=<key>` for each permitted profile, none = any |
-| GET, POST | `/ca/<ca_id>/download` | Export CA. `pem`/`chain` via GET; `key`/`pkcs12` are **POST-only** (private-key material). `pkcs12` needs a `password` **form** field; `format=chain&via=<alt_id>` builds the chain through an alternate certificate |
+| GET, POST | `/ca/<ca_id>/download` | Export CA. `pem`/`chain` via GET; `key`/`pkcs12` are **POST-only** (private-key material). `pkcs12` needs a `password` **form** field and is not available for an ML-DSA CA (use `key`); `format=chain&via=<alt_id>` builds the chain through an alternate certificate |
 
 #### Certificate Management
 

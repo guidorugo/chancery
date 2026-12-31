@@ -1088,7 +1088,7 @@ acceptable), *Authorize* with a `read` token → `GET /ca/` executes, a POST wit
 
 ---
 
-## F23. Post-quantum key types: ML-DSA and ML-KEM (shipped as v3.9.0)
+## F23. Post-quantum key types: ML-DSA and ML-KEM (shipped as v3.9.0, PR #227)
 
 **Status.** Requested and implemented 2026-12-30, on top of the cryptography 51.0.1 bump
 (PR #226). Not part of the lettered plan of 14-09-26; recorded here like F20–F22.
