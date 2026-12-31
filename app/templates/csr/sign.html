@@ -66,6 +66,7 @@
                                         </div>
                                     </div>
                                 </div>
+                                <div class="form-text" id="ku_limit_hint" hidden>This request has an {{ csr_key_type }} key, which signs and does nothing else: its certificate carries Digital Signature and Content Commitment only. The other usages are left out, whatever the profile lists.</div>
                             </div>
                             <div class="mb-3">
                                 <label class="form-label">Extended Key Usage</label>
@@ -129,6 +130,7 @@
 // editable. A CA's allow-list greys out the profiles it may not use.
 var profiles = {{ profiles_json|tojson }};
 var caAllowedProfiles = {{ ca_allowed_json|tojson }};
+var csrKeyUsageLimit = {{ key_usage_limit|tojson }};
 
 function profileByKey(key) {
     for (var i = 0; i < profiles.length; i++) { if (profiles[i].key === key) return profiles[i]; }
@@ -153,6 +155,21 @@ function applyProfile() {
     if (hint) hint.textContent = custom
         ? 'Custom: Key Usage and Extended Key Usage come from the checkboxes below.'
         : 'Key Usage and Extended Key Usage are fixed by this profile.';
+    applyKeyUsageLimits(custom);
+}
+
+// F23: a post-quantum key carries only the Key Usages its algorithm allows
+// (RFC 9881). The server applies the rule whatever is posted; this keeps the
+// checkboxes showing what the certificate will actually carry.
+function applyKeyUsageLimits(custom) {
+    var allowed = csrKeyUsageLimit;
+    document.querySelectorAll('.ku-check').forEach(function(cb) {
+        if (!allowed || allowed.indexOf(cb.id) !== -1) return;
+        cb.checked = false;
+        cb.disabled = true;
+    });
+    var limitHint = document.getElementById('ku_limit_hint');
+    if (limitHint) limitHint.hidden = !allowed;
 }
 
 function filterProfilesForCa() {

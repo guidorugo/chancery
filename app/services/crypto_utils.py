@@ -6,6 +6,8 @@ from cryptography.hazmat.primitives.asymmetric import ec, ed448, ed25519, rsa
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 import base64
 
+from . import pqc
+
 
 SALT_SIZE = 16
 PBKDF2_ITERATIONS = 600_000
@@ -18,7 +20,15 @@ PBKDF2_ITERATIONS = 600_000
 # separate hash (`hash_for_key` returns None, which is what pyca expects).
 # Anything else — DSA, other curves, unknown algorithms — is refused at every
 # entry point instead of being carried along as key_type "Unknown".
-KEY_TYPES = ("RSA", "EC", "ED25519", "ED448")
+#
+# Post-quantum (F23, 3.9.0, `services.pqc`): ML-DSA-44/65/87 are signature
+# keys and join KEY_TYPES; like the Edwards curves they have no size to choose
+# and no separate digest. ML-KEM-768/1024 cannot sign, so they are a separate
+# list that only direct certificate creation accepts (`kem=True`).
+CLASSICAL_KEY_TYPES = ("RSA", "EC", "ED25519", "ED448")
+KEY_TYPES = CLASSICAL_KEY_TYPES + pqc.SIGNATURE_TYPES    # CA keys, certificates, CSRs
+KEM_KEY_TYPES = pqc.KEM_TYPES                            # directly created certificates only
+CERTIFICATE_KEY_TYPES = KEY_TYPES + KEM_KEY_TYPES
 EC_SIZES = (256, 384, 521)
 # The `key_size` stored for an Edwards key (the column is NOT NULL): the key's
 # bit length, fixed per algorithm.
@@ -28,18 +38,22 @@ _ED_PRIVATE = {"ED25519": ed25519.Ed25519PrivateKey, "ED448": ed448.Ed448Private
 _ED_PUBLIC = {ed25519.Ed25519PublicKey: "ED25519", ed448.Ed448PublicKey: "ED448"}
 
 
-def generate_key(key_type, key_size=None):
+def generate_key(key_type, key_size=None, *, kem=False):
     """Generate a private key of `key_type` after the key policy check (B5).
     `key_size` is bits for RSA, the curve size for EC, and ignored for the
-    Edwards curves (their size is fixed)."""
+    Edwards curves and the post-quantum algorithms (nothing to choose).
+    An ML-KEM key is only generated for a caller that says `kem=True` — it
+    cannot sign, so only direct certificate creation and its re-key ask."""
     from .policy import enforce_key_strength
-    enforce_key_strength(key_type, key_size)
+    enforce_key_strength(key_type, key_size, kem=kem)
     if key_type == "RSA":
         return rsa.generate_private_key(public_exponent=65537, key_size=key_size)
     if key_type == "EC":
         return ec.generate_private_key(_EC_CURVES[key_size]())
     if key_type in _ED_PRIVATE:
         return _ED_PRIVATE[key_type].generate()
+    if pqc.is_pq(key_type):
+        return pqc.generate(key_type)
     raise ValueError(f"Unsupported key type: {key_type}")
 
 
@@ -56,13 +70,31 @@ def key_info(public_key):
     for cls, name in _ED_PUBLIC.items():
         if isinstance(public_key, cls):
             return name, ED_KEY_SIZES[name]
-    raise ValueError("Unsupported key algorithm; Chancery supports RSA, EC P-256/P-384/P-521, Ed25519 and Ed448.")
+    pq_name = pqc.name_of(public_key)
+    if pq_name is not None:
+        return pq_name, pqc.KEY_SIZES[pq_name]
+    from .policy import UNSUPPORTED_KEY_ALGORITHM
+    raise ValueError(UNSUPPORTED_KEY_ALGORITHM)
+
+
+def key_display(key_type, key_size):
+    """How a stored key is shown: "RSA 2048", "EC 384", "ED25519 256" — and
+    just the name for a post-quantum key, whose parameter set is in it."""
+    if pqc.is_pq(key_type):
+        return key_type
+    return f"{key_type} {key_size}"
 
 
 def is_ed_key(key):
     """True for an Ed25519/Ed448 private or public key."""
     return isinstance(key, (ed25519.Ed25519PrivateKey, ed25519.Ed25519PublicKey,
                             ed448.Ed448PrivateKey, ed448.Ed448PublicKey))
+
+
+def signs_without_digest(key):
+    """True for a key whose signature takes no separate hash: EdDSA and
+    ML-DSA sign the message itself."""
+    return is_ed_key(key) or pqc.name_of(key) is not None
 
 
 # F6: digest names accepted by RSA_SIGNATURE_HASH, and the per-curve mapping
@@ -84,9 +116,9 @@ def _signature_hash_config():
 def signature_hash_name(key_type, key_size):
     """The digest NAME ("sha256"/"sha384"/"sha512") a signature by a key of
     this type/size gets under the configured policy, or None for the Edwards
-    curves. Keyed on the stored columns so it also works while a root CA is
-    being self-signed (no certificate yet)."""
-    if key_type in ED_KEY_SIZES:
+    curves and ML-DSA. Keyed on the stored columns so it also works while a
+    root CA is being self-signed (no certificate yet)."""
+    if key_type in ED_KEY_SIZES or pqc.is_pq(key_type):
         return None
     policy, rsa_hash = _signature_hash_config()
     if policy != "match-curve":
@@ -104,10 +136,10 @@ def hash_for_key_params(key_type, key_size):
 
 def hash_for_key(key):
     """The digest to pass to a pyca `sign()` for this key: None for the
-    Edwards curves (EdDSA hashes internally); otherwise SHA-256, or the
-    curve-matched / configured digest under SIGNATURE_HASH_POLICY=match-curve
-    (F6)."""
-    if is_ed_key(key):
+    Edwards curves and ML-DSA (both sign the message itself, and pyca refuses
+    a digest for them); otherwise SHA-256, or the curve-matched / configured
+    digest under SIGNATURE_HASH_POLICY=match-curve (F6)."""
+    if signs_without_digest(key):
         return None
     return hash_for_key_params(*key_info(key))
 

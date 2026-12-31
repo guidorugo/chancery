@@ -19,9 +19,9 @@ pytest.importorskip("pkcs11")  # skip whole module if the library is absent
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import rsa, ec, ed25519, ed448, padding
+from cryptography.hazmat.primitives.asymmetric import rsa, ec, ed25519, ed448, mldsa, mlkem, padding
 from cryptography.x509 import ocsp
-from cryptography.x509.oid import NameOID
+from cryptography.x509.oid import NameOID, SignatureAlgorithmOID
 
 from app.services import ca_service, cert_service, crl_service, ocsp_service
 from app.services.crypto_utils import decrypt_private_key
@@ -615,3 +615,175 @@ def test_delegated_responder_from_an_hsm_ca(app, db, hsm_config, monkeypatch):
         assert resp.certificates == [responder]
         assert resp.responder_key_hash == x509.SubjectKeyIdentifier.from_public_key(responder.public_key()).digest
         responder.public_key().verify(resp.signature, resp.tbs_response_bytes, ec.ECDSA(resp.signature_hash_algorithm))
+
+
+# --- F23: post-quantum keys and the token -----------------------------------
+
+_SPKI = (serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+
+
+@pytest.mark.parametrize("ca_key_type,ca_key_size", [("RSA", 2048), ("EC", 384), ("ED25519", 0)])
+def test_hsm_ca_issues_for_post_quantum_subject_keys(app, db, hsm_config, ca_key_type, ca_key_size):
+    """The token signs, the subject key is whatever the software side made. The
+    certificate is built with a throwaway key and re-assembled around the
+    token's signature, so an ML-DSA / ML-KEM SubjectPublicKeyInfo has to come
+    through that round trip untouched."""
+    with app.app_context():
+        root = ca_service.create_root_ca(
+            name=f"PQ Subjects {ca_key_type}", subject_attrs={"CN": f"PQ Subjects {ca_key_type}"},
+            key_type=ca_key_type, key_size=ca_key_size, validity_days=3650,
+            passphrase=PASSPHRASE, backend="softhsm")
+        assert root.key_backend == "softhsm" and root.private_key_enc == b""
+        ca_cert = x509.load_pem_x509_certificate(root.certificate_pem.encode())
+        issued = {}
+        for key_type, public_cls, usage in (
+                ("ML-DSA-44", mldsa.MLDSA44PublicKey, "digital_signature"),
+                ("ML-DSA-87", mldsa.MLDSA87PublicKey, "digital_signature"),
+                ("ML-KEM-768", mlkem.MLKEM768PublicKey, "key_encipherment"),
+                ("ML-KEM-1024", mlkem.MLKEM1024PublicKey, "key_encipherment")):
+            cert = cert_service.create_certificate(
+                root, {"CN": f"{key_type.lower()}.example"}, [f"{key_type.lower()}.example"], 90, PASSPHRASE,
+                key_type=key_type, key_size=0)
+            leaf = x509.load_pem_x509_certificate(cert.certificate_pem.encode())
+            leaf.verify_directly_issued_by(ca_cert)
+            assert isinstance(leaf.public_key(), public_cls) and cert.key_type == key_type
+            key = decrypt_private_key(cert.private_key_enc, PASSPHRASE)
+            assert key.public_key().public_bytes(*_SPKI) == leaf.public_key().public_bytes(*_SPKI)
+            ku = leaf.extensions.get_extension_for_class(x509.KeyUsage).value
+            assert getattr(ku, usage) and ku.digital_signature == (usage == "digital_signature")
+            issued[key_type] = cert
+
+        # a request signed with an ML-DSA key, signed by the token
+        from app.services import csr_service
+        csr_model, _key_pem, _ = csr_service.create_csr({"CN": "pq-csr.example"}, ["pq-csr.example"],
+                                                        "ML-DSA-65", 0, None)
+        db.session.commit()
+        signed = cert_service.sign_csr(csr_model, root, 30, PASSPHRASE)
+        x509.load_pem_x509_certificate(signed.certificate_pem.encode()).verify_directly_issued_by(ca_cert)
+        assert signed.key_type == "ML-DSA-65"
+
+        # a software ML-DSA intermediate under the HSM root: the parent's backend signs the child
+        inter = ca_service.create_intermediate_ca(
+            f"PQ Under HSM {ca_key_type}", root, {"CN": f"PQ Under HSM {ca_key_type}"},
+            "ML-DSA-65", 0, 1825, PASSPHRASE, backend="software")
+        inter_cert = x509.load_pem_x509_certificate(inter.certificate_pem.encode())
+        inter_cert.verify_directly_issued_by(ca_cert)
+        assert inter.key_backend == "software" and inter.is_exportable and not inter.pkcs12_exportable
+        leaf = cert_service.create_certificate(inter, {"CN": "under-pq.example"}, [], 30, PASSPHRASE,
+                                               key_type="EC", key_size=256)
+        leaf_cert = x509.load_pem_x509_certificate(leaf.certificate_pem.encode())
+        leaf_cert.verify_directly_issued_by(inter_cert)
+        assert leaf_cert.signature_algorithm_oid == SignatureAlgorithmOID.ML_DSA_65
+
+        # revocation of a post-quantum leaf lands in the token-signed CRL, and OCSP says so
+        crl_service.revoke_certificate(issued["ML-DSA-44"].id, passphrase=PASSPHRASE)
+        crl = x509.load_pem_x509_crl(root.crl_pem.encode())
+        assert crl.is_signature_valid(ca_cert.public_key())
+        assert crl.get_revoked_certificate_by_serial_number(int(issued["ML-DSA-44"].serial_number, 16)) is not None
+        req = ocsp.OCSPRequestBuilder().add_certificate(
+            x509.load_pem_x509_certificate(issued["ML-KEM-768"].certificate_pem.encode()), ca_cert, hashes.SHA256()).build()
+        resp = ocsp.load_der_ocsp_response(ocsp_service.build_ocsp_response(
+            req.public_bytes(serialization.Encoding.DER), root, PASSPHRASE))
+        assert resp.certificate_status == ocsp.OCSPCertStatus.GOOD
+
+
+def test_post_quantum_root_signs_hsm_intermediate(app, db, hsm_config):
+    with app.app_context():
+        root = ca_service.create_root_ca(
+            name="PQ Root Over HSM", subject_attrs={"CN": "PQ Root Over HSM"},
+            key_type="ML-DSA-65", key_size=0, validity_days=3650, passphrase=PASSPHRASE, backend="software")
+        root_cert = x509.load_pem_x509_certificate(root.certificate_pem.encode())
+        child = ca_service.create_intermediate_ca(
+            "HSM Under PQ", root, {"CN": "HSM Under PQ"}, "EC", 256, 1825, PASSPHRASE, backend="softhsm")
+        child_cert = x509.load_pem_x509_certificate(child.certificate_pem.encode())
+        assert child.key_backend == "softhsm" and child.private_key_enc == b""
+        assert child_cert.signature_algorithm_oid == SignatureAlgorithmOID.ML_DSA_65
+        child_cert.verify_directly_issued_by(root_cert)
+        leaf = cert_service.create_certificate(child, {"CN": "hsm-under-pq.example"}, [], 30, PASSPHRASE,
+                                               key_type="ML-DSA-44", key_size=0)
+        x509.load_pem_x509_certificate(leaf.certificate_pem.encode()).verify_directly_issued_by(child_cert)
+
+
+def test_token_refuses_post_quantum_ca_keys(client, admin_user, app, db, hsm_config):
+    """SoftHSM has no ML-DSA mechanism: generation, import and migration are
+    refused with the reason, and nothing is left behind in the token."""
+    from pkcs11 import Attribute, ObjectClass
+
+    def private_objects():
+        with pkcs11_session.session_scope() as session:
+            return len(list(session.get_objects({Attribute.CLASS: ObjectClass.PRIVATE_KEY})))
+
+    with app.app_context():
+        before = private_objects()
+        for key_type in ("ML-DSA-44", "ML-DSA-65", "ML-DSA-87"):
+            with pytest.raises(ValueError, match=f"{key_type} keys cannot be held in the HSM token"):
+                ca_service.create_root_ca(
+                    name=f"HSM {key_type}", subject_attrs={"CN": f"HSM {key_type}"}, key_type=key_type,
+                    key_size=0, validity_days=3650, passphrase=PASSPHRASE, backend="softhsm")
+        with pytest.raises(ValueError, match="cannot be held in the HSM token"):
+            get_backend("softhsm").import_ca_key(mldsa.MLDSA65PrivateKey.generate(), label="pq-refused")
+
+        # the form / API: an explicit HSM choice is a 400 with the reason ...
+        client.post("/auth/login", data={"username": "testadmin", "password": "adminpass"})
+        data = {"mode": "generate", "name": "UI HSM PQ", "cn": "UI HSM PQ", "key_type": "ML-DSA-65",
+                "validity_days": "3650", "ca_type": "root"}
+        resp = client.post("/ca/create", data=dict(data, key_backend="softhsm"),
+                           headers={"Accept": "application/json"})
+        assert resp.status_code == 400 and "cannot be held in the HSM token" in resp.get_json()["error"]
+        # ... and so is the deployment default where it applies (a caller that names no
+        # backend): never a silent fall back to a software key
+        app.config["KEY_BACKEND"] = "softhsm"
+        with pytest.raises(ValueError, match="use the software key backend"):
+            ca_service.create_root_ca(
+                name="Default HSM PQ", subject_attrs={"CN": "Default HSM PQ"}, key_type="ML-DSA-65",
+                key_size=0, validity_days=3650, passphrase=PASSPHRASE)
+        # the route's own default is the software backend, whatever KEY_BACKEND says
+        resp = client.post("/ca/create", data=data, headers={"Accept": "application/json"})
+        assert resp.status_code == 201, resp.data
+        assert resp.get_json()["key_backend"] == "software"
+        app.config["KEY_BACKEND"] = "software"
+
+        assert private_objects() == before
+        assert ca_service.CertificateAuthority.query.filter_by(key_backend="softhsm").count() == 0
+        page = client.get(f"/ca/{resp.get_json()['id']}").get_data(as_text=True)
+        assert 'id="pkcs12_unavailable"' in page
+
+
+def test_migrate_to_hsm_leaves_post_quantum_cas_alone(app, db, hsm_config):
+    with app.app_context():
+        pq = ca_service.create_root_ca(
+            name="Stay Software", subject_attrs={"CN": "Stay Software"}, key_type="ML-DSA-65", key_size=0,
+            validity_days=3650, passphrase=PASSPHRASE, backend="software")
+        rsa_ca = ca_service.create_root_ca(
+            name="Go To Token", subject_attrs={"CN": "Go To Token"}, key_type="RSA", key_size=2048,
+            validity_days=3650, passphrase=PASSPHRASE, backend="software")
+        pq_id, rsa_id, enc_before = pq.id, rsa_ca.id, pq.private_key_enc
+        runner = app.test_cli_runner()
+
+        # naming it is an error that says why
+        result = runner.invoke(args=["keys", "migrate-to-hsm", "--ca-id", str(pq_id), "--yes"])
+        assert result.exit_code != 0
+        assert "has an ML-DSA-65 key, which the HSM token cannot hold" in result.output
+
+        # a bulk run skips it, says so, and migrates the rest
+        result = runner.invoke(args=["keys", "migrate-to-hsm", "--dry-run"])
+        assert result.exit_code == 0, result.output
+        assert f"Skipping [{pq_id}] Stay Software: an ML-DSA-65 key cannot be held in the HSM token." in result.output
+        assert f"[{rsa_id}] Go To Token (RSA 2048)" in result.output
+        assert f"[{pq_id}] Stay Software (" not in result.output
+        result = runner.invoke(args=["keys", "migrate-to-hsm"], input="y\n")
+        assert result.exit_code == 0, result.output
+
+        db.session.expire_all()
+        pq = db.session.get(ca_service.CertificateAuthority, pq_id)
+        assert pq.key_backend == "software" and pq.private_key_enc == enc_before and pq.key_label is None
+        assert db.session.get(ca_service.CertificateAuthority, rsa_id).key_backend == "softhsm"
+        # and it still signs with its software key
+        cert = cert_service.create_certificate(pq, {"CN": "still-software.example"}, [], 30, PASSPHRASE,
+                                               key_type="ML-DSA-44", key_size=0)
+        x509.load_pem_x509_certificate(cert.certificate_pem.encode()).verify_directly_issued_by(
+            x509.load_pem_x509_certificate(pq.certificate_pem.encode()))
+
+        # with nothing else to migrate, the bulk run ends cleanly
+        result = runner.invoke(args=["keys", "migrate-to-hsm"])
+        assert result.exit_code == 0 and "No software-keyed CAs to migrate." in result.output

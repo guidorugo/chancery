@@ -12,11 +12,16 @@ Static-document rule: nothing here may come from the database, the request or a
 secret. Config-derived limits are expressed with ``Cfg`` and resolved by the
 builder from ``current_app.config`` (non-secret policy numbers only).
 """
+from .. import crypto_utils
 
 FORM = "application/x-www-form-urlencoded"
 MULTIPART = "multipart/form-data"
 
-KEY_TYPES = ("RSA", "EC", "ED25519", "ED448")
+# The central lists (static: code, not database). KEY_TYPES can sign — CA keys,
+# certificates, generated CSRs; CERTIFICATE_KEY_TYPES adds ML-KEM, which only a
+# directly created certificate can carry (F23).
+KEY_TYPES = crypto_utils.KEY_TYPES
+CERTIFICATE_KEY_TYPES = crypto_utils.CERTIFICATE_KEY_TYPES
 REVOCATION_REASONS = ("unspecified", "key_compromise", "ca_compromise", "affiliation_changed",
                       "superseded", "cessation_of_operation", "certificate_hold",
                       "privilege_withdrawn", "aa_compromise")
@@ -88,10 +93,20 @@ SUBJECT_FIELDS = [
     field("locality", "Locality (L)."),
 ]
 
-KEY_TYPE_FIELD = field("key_type", "Key algorithm. Ed25519/Ed448 are refused by browsers and Windows "
-                       "Schannel for TLS server certificates.", enum=KEY_TYPES, default="RSA")
+_KEY_TYPE_NOTE = ("Key algorithm. Ed25519/Ed448 are refused by browsers and Windows Schannel for TLS "
+                  "server certificates. `ML-DSA-44`/`-65`/`-87` are post-quantum signature keys "
+                  "(FIPS 204, RFC 9881): software key backend only, no PKCS#12 export, and the "
+                  "relying party needs an ML-DSA capable stack (OpenSSL 3.5 or newer, for one).")
+KEY_TYPE_FIELD = field("key_type", _KEY_TYPE_NOTE, enum=KEY_TYPES, default="RSA")
+CERT_KEY_TYPE_FIELD = field(
+    "key_type", _KEY_TYPE_NOTE + " `ML-KEM-768`/`-1024` are post-quantum key-encapsulation keys "
+    "(FIPS 203, RFC 9935): only here, where the CA generates and escrows the key; the "
+    "certificate's Key Usage is keyEncipherment alone. For an ML-DSA key the usages it cannot "
+    "carry (keyEncipherment, dataEncipherment, keyAgreement) are left out of the certificate "
+    "whatever the profile says.", enum=CERTIFICATE_KEY_TYPES, default="RSA")
 KEY_SIZE_FIELD = int_field("key_size", "Key size in bits: RSA within `MIN_RSA_KEY_SIZE`–`MAX_RSA_KEY_SIZE` "
-                           "(see `info.x-chancery-limits`), EC 256/384/521; ignored for Ed25519/Ed448.",
+                           "(see `info.x-chancery-limits`), EC 256/384/521; ignored for Ed25519/Ed448 "
+                           "and the post-quantum algorithms.",
                            default=2048)
 SAN_FIELD = field("san", "Subject Alternative Names, one per line: a bare hostname or `DNS:`, `IP:` "
                   "(v4/v6), `EMAIL:`, `URI:`, `UPN:` entries. Any other prefix is a 400.")
@@ -134,7 +149,8 @@ PROFILE_FORM_FIELDS = [
      ("digital_signature", "key_encipherment", "content_commitment", "data_encipherment", "key_agreement")] + [
     on_flag(f"eku_{n}", f"Extended Key Usage *{n}* (ignored for `custom`).", literal=False) for n in
     ("serverAuth", "clientAuth", "codeSigning", "emailProtection", "timeStamping", "ocspSigning")] + [
-    on_flag(f"kt_{t}", f"Allow {t} keys (no `kt_*` field = any algorithm).", literal=False) for t in KEY_TYPES] + [
+    on_flag(f"kt_{t}", f"Allow {t} keys (no `kt_*` field = any algorithm).", literal=False)
+    for t in CERTIFICATE_KEY_TYPES] + [
     on_flag(f"ec_{s}", f"Allow P-{s} EC keys (no `ec_*` field = any curve).", literal=False) for s in (256, 384, 521)] + [
     on_flag(f"san_{t}", f"Allow `{t.upper()}:` SANs (no `san_*` field = any type).", literal=False) for t in
     ("dns", "ip", "email", "uri", "upn")]
@@ -322,7 +338,8 @@ _add(
     op("ca.download:POST", tag="Certificate Authorities", role="admin", summary="Export the CA private key or PKCS#12 bundle (returns private-key material)",
        description="`format=key` returns the unencrypted private key (PEM, PKCS#8); `format=pkcs12` a bundle of "
                    "certificate, key and parent chain protected with `password`. Refused for certificate-only and "
-                   "HSM-backed CAs (the key is not exportable). `pem`/`chain` also work over POST." + KEY_MATERIAL_NOTE,
+                   "HSM-backed CAs (the key is not exportable); `pkcs12` is not available for an ML-DSA key (use "
+                   "`key`). `pem`/`chain` also work over POST." + KEY_MATERIAL_NOTE,
        body=[field("format", "What to export.", enum=("key", "pkcs12", "pem", "chain"), default="pem"),
              secret_field("password", "pkcs12: export password (required, non-empty)."),
              int_field("via", "chain: alternate CA certificate id to build the chain through.")],
@@ -413,7 +430,7 @@ _add(
        description="Generates a key pair and issues a certificate from `ca_id`; the private key is escrowed "
                    "(encrypted) and downloadable with `POST /certificates/{cert_id}/download-key`. Disabled while "
                    "dual control is active (use the CSR flow; the bootstrap admin is exempt).",
-       body=[*SUBJECT_FIELDS, int_field("ca_id", "Issuing CA.", required=True), KEY_TYPE_FIELD, KEY_SIZE_FIELD,
+       body=[*SUBJECT_FIELDS, int_field("ca_id", "Issuing CA.", required=True), CERT_KEY_TYPE_FIELD, KEY_SIZE_FIELD,
              LEAF_VALIDITY_FIELD, SAN_FIELD, PROFILE_FIELD, CRL_DP_FIELD, *KU_FIELDS, *EKU_FIELDS],
        responses={201: ("The new certificate.", "CertificateDetail"), 400: "BadRequest", 403: "Forbidden",
                   404: "NotFound", 500: "ServerError"}),
@@ -456,7 +473,8 @@ _add(
 
     op("certificates.download:POST", tag="Certificates", role="any", summary="Export a PKCS#12 bundle (returns private-key material)",
        description="`format=pkcs12` bundles certificate, escrowed private key and chain under `password`; only a "
-                   "certificate with an escrowed key can be exported this way. The other formats also work over POST."
+                   "certificate with an escrowed key can be exported this way, and not one with an ML-DSA or ML-KEM "
+                   "key (use `download-key`). The other formats also work over POST."
                    + KEY_MATERIAL_NOTE,
        body=[field("format", "Encoding / bundle.", enum=("pkcs12", "pem", "der", "fullchain", "chain"), default="pem"),
              secret_field("password", "pkcs12: export password."),

@@ -28,21 +28,32 @@
                         <div class="col-md-6">
                             <div class="mb-3">
                                 <label for="key_type" class="form-label">Key Type
-                                    <span class="field-info" data-bs-toggle="tooltip" title="RSA is widely compatible. EC (P-256/P-384/P-521) offers smaller keys with equivalent security. Ed25519/Ed448 are modern EdDSA keys for mTLS, SSH-style use and code signing (not browser TLS).">!</span>
+                                    <span class="field-info" data-bs-toggle="tooltip" title="RSA is widely compatible. EC (P-256/P-384/P-521) offers smaller keys with equivalent security. Ed25519/Ed448 are modern EdDSA keys for mTLS, SSH-style use and code signing (not browser TLS). ML-DSA is the post-quantum signature standard (FIPS 204) and needs ML-DSA capable clients; ML-KEM is the post-quantum key-encapsulation standard (FIPS 203) — an encryption key, not a signing one.">!</span>
                                 </label>
                                 <select class="form-select" id="key_type" name="key_type">
                                     <option value="RSA">RSA</option>
                                     <option value="EC">EC</option>
                                     <option value="ED25519">Ed25519</option>
                                     <option value="ED448">Ed448</option>
+                                    <optgroup label="Post-quantum signatures (ML-DSA)">
+                                        <option value="ML-DSA-44">ML-DSA-44</option>
+                                        <option value="ML-DSA-65">ML-DSA-65</option>
+                                        <option value="ML-DSA-87">ML-DSA-87</option>
+                                    </optgroup>
+                                    <optgroup label="Post-quantum key encapsulation (ML-KEM)">
+                                        <option value="ML-KEM-768">ML-KEM-768</option>
+                                        <option value="ML-KEM-1024">ML-KEM-1024</option>
+                                    </optgroup>
                                 </select>
                                 <div class="form-text" id="ed_note" hidden>Ed25519 / Ed448 sign with EdDSA (no key size to choose). Browsers and Windows Schannel do not accept them for TLS server certificates — use them for mTLS between modern stacks (Go, OpenSSL 3, rustls), SSH-style use and code signing.</div>
+                                <div class="form-text" id="pq_note" hidden>ML-DSA (FIPS 204) is the post-quantum signature standard; 44 / 65 / 87 are its parameter sets (NIST security categories 2 / 3 / 5 — there is no key size to choose). Keys and signatures are several kilobytes, so certificates, CRLs and OCSP responses grow accordingly, and whoever verifies them needs an ML-DSA capable stack (OpenSSL 3.5 or newer, for example). Support in browsers and operating-system TLS is recent and uneven: test the clients you depend on. The private key is downloaded as PEM (no PKCS#12), and the certificate carries signature Key Usages only.</div>
+                                <div class="form-text" id="kem_note" hidden>ML-KEM (FIPS 203) is the post-quantum key-encapsulation standard; 768 / 1024 are its parameter sets (NIST security categories 3 / 5). The key receives encrypted data and cannot sign, so it cannot authenticate a TLS connection or a signed message, and there is no certificate request for it — the CA generates the key and keeps it for download as PEM (no PKCS#12). The certificate carries Key Encipherment as its only Key Usage (RFC 9935).</div>
                             </div>
                         </div>
                         <div class="col-md-6">
                             <div class="mb-3">
                                 <label for="key_size" class="form-label">Key Size
-                                    <span class="field-info" data-bs-toggle="tooltip" title="For RSA: 2048, 3072 or 4096 bits. For EC: the curve size (256, 384 or 521). Fixed for Ed25519/Ed448.">!</span>
+                                    <span class="field-info" data-bs-toggle="tooltip" title="For RSA: 2048, 3072 or 4096 bits. For EC: the curve size (256, 384 or 521). Fixed for Ed25519/Ed448 and for the post-quantum algorithms, whose parameter set is part of the name.">!</span>
                                 </label>
                                 <select class="form-select" id="key_size" name="key_size">
                                     <option value="2048">2048</option>
@@ -157,6 +168,7 @@
                             </div>
                         </div>
                     </div>
+                    <div class="form-text" id="ku_limit_hint" hidden>The selected key type limits Key Usage: an ML-DSA key signs (Digital Signature, Content Commitment) and an ML-KEM key carries Key Encipherment alone. The other usages are left out of the certificate, whatever the profile lists.</div>
                 </div>
                 <div class="mb-3">
                     <label class="form-label">Extended Key Usage</label>
@@ -228,12 +240,21 @@ function updateKeySizes() {
         keySizeSelect.add(new Option('256 (P-256)', '256'));
         keySizeSelect.add(new Option('384 (P-384)', '384'));
         keySizeSelect.add(new Option('521 (P-521)', '521'));
+    } else if (keyType.indexOf('ML-') === 0) {
+        // F23: the parameter set is part of the algorithm name; the server ignores key_size.
+        keySizeSelect.add(new Option('set by the algorithm', '0'));
+        keySizeSelect.disabled = true;
     } else {
         // F5: Edwards curves have a fixed size; the server ignores key_size for them.
         keySizeSelect.add(new Option(keyType === 'ED25519' ? '256 (fixed)' : '456 (fixed)', keyType === 'ED25519' ? '256' : '456'));
         keySizeSelect.disabled = true;
     }
     if (edNote) edNote.hidden = !(keyType === 'ED25519' || keyType === 'ED448');
+    var pqNote = document.getElementById('pq_note');
+    if (pqNote) pqNote.hidden = keyType.indexOf('ML-DSA-') !== 0;
+    var kemNote = document.getElementById('kem_note');
+    if (kemNote) kemNote.hidden = keyType.indexOf('ML-KEM-') !== 0;
+    applyProfile();  // re-derive the Key Usage checkboxes for this key type
 }
 
 // F1: profiles come from the database (Preferences -> Profiles). A named
@@ -241,6 +262,7 @@ function updateKeySizes() {
 // editable. A CA's allow-list greys out the profiles it may not use.
 var profiles = {{ profiles_json|tojson }};
 var caAllowedProfiles = {{ ca_allowed_json|tojson }};
+var keyUsageLimits = {{ key_usage_limits|tojson }};
 
 function profileByKey(key) {
     for (var i = 0; i < profiles.length; i++) { if (profiles[i].key === key) return profiles[i]; }
@@ -265,6 +287,29 @@ function applyProfile() {
     if (hint) hint.textContent = custom
         ? 'Custom: Key Usage and Extended Key Usage come from the checkboxes below.'
         : 'Key Usage and Extended Key Usage are fixed by this profile.';
+    applyKeyUsageLimits(custom);
+}
+
+// F23: a post-quantum key carries only the Key Usages its algorithm allows
+// (RFC 9881 / RFC 9935). The server applies the rule whatever is posted; this
+// keeps the checkboxes showing what the certificate will actually carry.
+function applyKeyUsageLimits(custom) {
+    var allowed = keyUsageLimits[document.getElementById('key_type').value] || null;
+    document.querySelectorAll('.ku-check').forEach(function(cb) {
+        var barred = !!allowed && allowed.indexOf(cb.id) === -1;
+        if (barred) {
+            if (custom && cb.dataset.kuSaved === undefined) cb.dataset.kuSaved = cb.checked ? '1' : '0';
+            cb.checked = false;
+            cb.disabled = true;
+        } else if (cb.dataset.kuSaved !== undefined) {
+            if (custom) cb.checked = cb.dataset.kuSaved === '1';
+            delete cb.dataset.kuSaved;
+        }
+    });
+    // A single permitted usage (ML-KEM: Key Encipherment) is not a choice.
+    if (custom && allowed && allowed.length === 1) document.getElementById(allowed[0]).checked = true;
+    var limitHint = document.getElementById('ku_limit_hint');
+    if (limitHint) limitHint.hidden = !allowed;
 }
 
 function filterProfilesForCa() {

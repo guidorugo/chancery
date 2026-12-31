@@ -8,8 +8,15 @@ from datetime import timedelta, timezone
 
 from flask import current_app
 from cryptography import x509
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives.asymmetric import rsa, ec, ed25519, ed448
 from cryptography.x509.oid import NameOID
+
+from . import pqc
+
+# One wording for every "we do not do that algorithm" refusal (G4-3).
+UNSUPPORTED_KEY_ALGORITHM = ("Unsupported key algorithm; Chancery supports RSA, EC P-256/P-384/P-521, "
+                             "Ed25519, Ed448 and ML-DSA-44/65/87.")
 
 
 def _cfg(key, default):
@@ -19,8 +26,12 @@ def _cfg(key, default):
         return default
 
 
-def enforce_key_strength(key_type, key_size):
-    """Reject weak — or absurdly large (G7-1) — key parameters before generating a key (B5)."""
+def enforce_key_strength(key_type, key_size, *, kem=False):
+    """Reject weak — or absurdly large (G7-1) — key parameters before generating a key (B5).
+
+    `kem=True` is said only by direct certificate creation (and the re-key of
+    such a certificate): an ML-KEM key cannot sign, so every other caller — CA
+    creation, CSR generation, the OCSP responder — refuses it here (F23)."""
     if key_type == "RSA":
         minimum = _cfg("MIN_RSA_KEY_SIZE", 2048)
         if key_size < minimum:
@@ -33,12 +44,32 @@ def enforce_key_strength(key_type, key_size):
             raise ValueError("EC key size must be one of 256, 384, or 521.")
     elif key_type in ("ED25519", "ED448"):
         return  # F5: fixed-size curves — nothing to choose
+    elif pqc.is_signature(key_type):
+        return  # F23: the parameter set is the name — nothing to choose
+    elif pqc.is_kem(key_type):
+        if not kem:
+            raise ValueError(pqc.KEM_REFUSAL.format(key_type=key_type))
     else:
         raise ValueError(f"Unsupported key type: {key_type}")
 
 
-def enforce_public_key_strength(public_key):
-    """Reject a weak public key presented in a CSR or import (B5)."""
+def public_key_of(obj):
+    """`obj.public_key()` for a certificate or CSR, with the library's
+    `UnsupportedAlgorithm` (SLH-DSA, ML-KEM-512, anything it has no code for)
+    turned into the same ValueError every other unsupported key gets — the
+    callers answer 400 for a ValueError and 500 for anything else."""
+    try:
+        return obj.public_key()
+    except UnsupportedAlgorithm:
+        raise ValueError(UNSUPPORTED_KEY_ALGORITHM) from None
+
+
+def enforce_public_key_strength(public_key, *, kem=False):
+    """Reject a weak public key presented in a CSR or import (B5).
+
+    `kem=True` accepts an ML-KEM key too: only the renewal of a certificate
+    that was created with one says so. A CSR or a CA certificate never
+    legitimately carries a key that cannot sign."""
     if isinstance(public_key, rsa.RSAPublicKey):
         minimum = _cfg("MIN_RSA_KEY_SIZE", 2048)
         if public_key.key_size < minimum:
@@ -55,11 +86,15 @@ def enforce_public_key_strength(public_key):
             raise ValueError("Unsupported EC curve; use P-256, P-384, or P-521.")
     elif isinstance(public_key, (ed25519.Ed25519PublicKey, ed448.Ed448PublicKey)):
         return  # F5: accepted deliberately
+    elif pqc.is_signature(pqc.name_of(public_key)):
+        return  # F23: ML-DSA-44/65/87 — fixed parameter sets, nothing to measure
+    elif pqc.is_kem(pqc.name_of(public_key)):
+        if not kem:
+            raise ValueError(pqc.KEM_REFUSAL.format(key_type=pqc.name_of(public_key)))
     else:
         # G4-3: an explicit allow-list — DSA, other curves and unknown
         # algorithms can no longer be signed or imported.
-        raise ValueError("Unsupported key algorithm; Chancery supports RSA, EC P-256/P-384/P-521, "
-                         "Ed25519 and Ed448.")
+        raise ValueError(UNSUPPORTED_KEY_ALGORITHM)
 
 
 def bounded_not_after(now, validity_days, ca_not_after=None, is_ca=False, is_intermediate=False):

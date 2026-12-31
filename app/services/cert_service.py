@@ -9,9 +9,9 @@ from cryptography.x509.oid import ExtensionOID, ExtendedKeyUsageOID
 from ..extensions import db
 from ..models.certificate import Certificate
 from .crypto_utils import encrypt_private_key, decrypt_private_key, generate_key, key_info
-from .policy import (enforce_public_key_strength, bounded_not_after, build_subject)
+from .policy import (enforce_public_key_strength, bounded_not_after, build_subject, public_key_of)
 from .keybackend import backend_for_ca
-from . import certificate_policies, name_constraints, profile_service, san
+from . import certificate_policies, name_constraints, pqc, profile_service, san
 
 
 def _build_san(san_list):
@@ -84,22 +84,26 @@ def sign_csr(csr_model, ca, validity_days, passphrase, san_list=None,
     ca_cert = x509.load_pem_x509_certificate(ca.certificate_pem.encode())
     csr = x509.load_pem_x509_csr(csr_model.csr_pem.encode())
 
+    # An algorithm the library has no code for (SLH-DSA, ...) is refused as
+    # such, before the signature check would trip over it.
+    csr_public_key = public_key_of(csr)
     # Proof-of-possession (B1): the CSR must be validly self-signed, proving
     # the requester holds the private key for the embedded public key.
     if not csr.is_signature_valid:
         raise ValueError("CSR signature is invalid (proof-of-possession failed); refusing to sign.")
-    enforce_public_key_strength(csr.public_key())  # B5
+    enforce_public_key_strength(csr_public_key)  # B5
 
     # F1: bound the request by the profile (key from the CSR, SANs as they
     # will be issued) before claiming the CSR.
     effective_san = san_list
     if not effective_san and csr_model.san_json:
         effective_san = json.loads(csr_model.san_json)
-    key_type, key_size = key_info(csr.public_key())
+    key_type, key_size = key_info(csr_public_key)
     key_usage, extended_key_usage, include_aia = profile_service.enforce(
         profile, key_type=key_type, key_size=key_size, validity_days=validity_days,
         san_list=effective_san, common_name=csr_model.common_name,
         key_usage=key_usage, extended_key_usage=extended_key_usage)
+    key_usage = pqc.key_usage(key_type, key_usage)  # F23: what an ML-DSA key may assert
     name_constraints.enforce(ca, {"CN": csr_model.common_name}, effective_san)  # F2
 
     _claim_csr(csr_model)
@@ -311,10 +315,16 @@ def create_certificate(ca, subject_attrs, san_list, validity_days, passphrase,
         san_list=san_list, common_name=subject_attrs.get("CN"),
         key_usage=key_usage, extended_key_usage=extended_key_usage)
 
+    # F23: a post-quantum key carries only the usages its algorithm allows
+    # (ML-DSA signs, ML-KEM encapsulates) whatever the profile was written for.
+    key_usage = pqc.key_usage(key_type, key_usage)
+
     name_constraints.enforce(ca, subject_attrs, san_list)  # F2: before any key is generated
 
-    key = generate_key(key_type, key_size)
-    key_type, key_size = key_info(key)  # canonical (an Edwards key has a fixed size)
+    # kem=True: this is the one place an ML-KEM key is generated — the CA
+    # holds the private key, so no proof of possession is needed.
+    key = generate_key(key_type, key_size, kem=True)
+    key_type, key_size = key_info(key)  # canonical (Edwards and post-quantum keys have a fixed size)
     subject = build_subject(subject_attrs)
 
     builder, now, serial = _leaf_builder(
@@ -425,15 +435,19 @@ def renew_certificate(old, passphrase, *, validity_days=None, rekey=False, revok
         profile, key_type=old.key_type, key_size=old.key_size, validity_days=validity_days,
         san_list=san_list, common_name=old.common_name,
         key_usage=key_usage, extended_key_usage=extended_key_usage)
+    key_usage = pqc.key_usage(old.key_type, key_usage)  # F23
     name_constraints.enforce(ca, {"CN": old.common_name}, san_list)  # F2 (a re-imported CA may constrain)
 
+    # An ML-KEM certificate only ever comes from direct creation, where the CA
+    # escrows the key — so its renewal may keep or replace that key (kem=True).
+    escrowed = bool(old.private_key_enc)
     if rekey:
-        key = generate_key(old.key_type, old.key_size)
+        key = generate_key(old.key_type, old.key_size, kem=escrowed)
         public_key = key.public_key()
         enc_key = encrypt_private_key(key, passphrase)
     else:
-        public_key = old_cert.public_key()
-        enforce_public_key_strength(public_key)  # B5: policy may have tightened since
+        public_key = public_key_of(old_cert)
+        enforce_public_key_strength(public_key, kem=escrowed)  # B5: policy may have tightened since
         enc_key = old.private_key_enc            # same ciphertext, same passphrase
 
     builder, now, serial = _leaf_builder(
@@ -506,6 +520,8 @@ def export_pkcs12(certificate, passphrase, export_password):
 
     if not certificate.private_key_enc:
         raise ValueError("No private key available for this certificate")
+    if not pqc.pkcs12_capable(certificate.key_type):  # F23: pyca would raise a TypeError
+        raise ValueError(pqc.PKCS12_REFUSAL.format(key_type=certificate.key_type))
     if not export_password:
         raise ValueError("An export password is required for PKCS#12.")
 

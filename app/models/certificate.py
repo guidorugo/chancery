@@ -14,7 +14,8 @@ class Certificate(db.Model):
     certificate_pem = db.Column(db.Text, nullable=False)
     private_key_enc = db.Column(db.LargeBinary, nullable=True)
     ca_id = db.Column(db.Integer, db.ForeignKey("certificate_authorities.id"), nullable=False)
-    key_type = db.Column(db.String(10), nullable=False)
+    # crypto_utils.CERTIFICATE_KEY_TYPES: the CA key types plus ML-KEM-768/1024
+    key_type = db.Column(db.String(16), nullable=False)
     key_size = db.Column(db.Integer, nullable=False)
     not_before = db.Column(db.DateTime, nullable=False)
     not_after = db.Column(db.DateTime, nullable=False)
@@ -57,6 +58,19 @@ class Certificate(db.Model):
             return certificate_policies.from_certificate(x509.load_pem_x509_certificate(self.certificate_pem.encode()))
         except Exception:
             return None
+
+    @property
+    def key_display(self):
+        """"RSA 2048", "EC 256", "ML-DSA-65" — the key as the pages show it."""
+        from ..services.crypto_utils import key_display
+        return key_display(self.key_type, self.key_size)
+
+    @property
+    def pkcs12_exportable(self):
+        """An escrowed key of a type PKCS#12 can carry — a post-quantum key
+        is downloaded as PEM only (F23)."""
+        from ..services import pqc
+        return bool(self.private_key_enc) and pqc.pkcs12_capable(self.key_type)
 
     @property
     def superseded_by_id(self):

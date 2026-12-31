@@ -18,7 +18,7 @@
     <span class="badge bg-info text-dark" data-bs-toggle="tooltip" title="Signing key held in a PKCS#11 token (SoftHSM); non-exportable.">HSM</span>
     {% endif %}
 {% endset %}
-{% call page_header(ca.name, id=ca.id, badges=badges, subtitle=("Root CA" if ca.is_root else "Intermediate CA") ~ " · " ~ ca.common_name ~ " · " ~ ca.key_type ~ " " ~ ca.key_size) %}
+{% call page_header(ca.name, id=ca.id, badges=badges, subtitle=("Root CA" if ca.is_root else "Intermediate CA") ~ " · " ~ ca.common_name ~ " · " ~ ca.key_display) %}
     <div class="btn-group">
         <a href="{{ url_for('public.download_ca_cert', ca_id=ca.id) }}" class="btn btn-outline-primary btn-sm"><i class="bi bi-download" aria-hidden="true"></i> Cert</a>
         <a href="{{ url_for('ca.download', ca_id=ca.id, format='chain') }}" class="btn btn-outline-primary btn-sm">Chain</a>
@@ -60,7 +60,7 @@
                     {% call kv("Type") %}{{ "Root CA" if ca.is_root else "Intermediate CA" }}{% endcall %}
                     {% if ca.parent %}{% call kv("Parent CA") %}<a href="{{ url_for('ca.detail', ca_id=ca.parent.id) }}">{{ ca.parent.name }}</a>{% endcall %}{% endif %}
                     {% call kv("Serial Number") %}<code>{{ ca.serial_number }}</code>{% endcall %}
-                    {% call kv("Key Type") %}{{ ca.key_type }} {{ ca.key_size }}{% endcall %}
+                    {% call kv("Key Type") %}{{ ca.key_display }}{% endcall %}
                     {% call kv("Key Protection") %}
                         {% if ca.key_backend == 'softhsm' %}
                         <span class="badge bg-info text-dark">HSM (SoftHSM / PKCS#11)</span>
@@ -123,7 +123,7 @@
                 </form>
             </div>
         </div>
-        {% if ca.is_exportable %}
+        {% if ca.pkcs12_exportable %}
         <div class="card mb-3">
             <div class="card-header"><span><i class="bi bi-box-arrow-down" aria-hidden="true"></i>Export PKCS#12</span></div>
             <div class="card-body">
@@ -138,6 +138,14 @@
                     </div>
                 </form>
                 <div class="form-text">Bundles the CA certificate, private key, and parent chain.</div>
+            </div>
+        </div>
+        {% elif ca.is_exportable %}
+        {# F23: the library has no PKCS#12 encoding for a post-quantum key — say so rather than drop the card #}
+        <div class="card mb-3">
+            <div class="card-header"><span><i class="bi bi-box-arrow-down" aria-hidden="true"></i>Export PKCS#12</span></div>
+            <div class="card-body">
+                <div class="form-text mt-0" id="pkcs12_unavailable">Not available for {{ ca.key_type }} keys. Download the certificate and the private key (<em>Key</em>, at the top of this page) as PEM instead.</div>
             </div>
         </div>
         {% endif %}

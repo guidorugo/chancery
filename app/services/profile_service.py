@@ -15,15 +15,17 @@ from sqlalchemy.exc import IntegrityError
 from ..extensions import db
 from ..models.certificate_profile import CertificateProfile
 from . import san as san_module
-from . import certificate_policies
+from . import certificate_policies, crypto_utils
 
 KU_FIELDS = ("digital_signature", "key_encipherment", "content_commitment",
              "data_encipherment", "key_agreement")
 EKU_NAMES = ("serverAuth", "clientAuth", "codeSigning", "emailProtection",
              "timeStamping", "ocspSigning")
 SAN_TYPES = san_module.TYPES  # dns, ip, email, uri, upn (F4)
-KEY_TYPES = ("RSA", "EC", "ED25519", "ED448")  # F5: Edwards curves are deliberate (G4-3)
-EC_SIZES = (256, 384, 521)
+# F5: Edwards curves are deliberate (G4-3). F23: the post-quantum types too —
+# ML-DSA wherever a signature key is, ML-KEM for directly created certificates.
+KEY_TYPES = crypto_utils.CERTIFICATE_KEY_TYPES
+EC_SIZES = crypto_utils.EC_SIZES
 
 
 def _ku(*on):

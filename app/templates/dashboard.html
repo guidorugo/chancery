@@ -120,7 +120,7 @@
                     <tr>
                         <td><a href="{{ url_for('ca.detail', ca_id=ca.id) }}">{{ ca.name }}</a>{% if ca.key_backend == 'softhsm' %} <span class="badge bg-info text-dark">HSM</span>{% endif %}</td>
                         <td>{{ "Root" if ca.is_root else "Intermediate" }}</td>
-                        <td class="text-nowrap">{{ ca.key_type }} {{ ca.key_size }}</td>
+                        <td class="text-nowrap">{{ ca.key_display }}</td>
                         <td>{{ ca.crl_number }}</td>
                         <td>{{ ca.certificates.count() }}</td>
                         <td class="text-nowrap">{{ ca.not_after.strftime('%Y-%m-%d') }}{{ expiry_badge(ca) }}</td>

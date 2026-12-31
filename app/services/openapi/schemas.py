@@ -120,7 +120,7 @@ OCSP_RESPONDER_STATUS = _obj({
     "not_after": ISO_DATETIME,
     "days_left": _int("Whole days until the responder certificate expires."),
     "valid": _bool("Issued by the current CA certificate and within its validity."),
-    "key_type": _str("Responder key algorithm (RSA, EC, ED25519, ED448)."),
+    "key_type": _str("Responder key algorithm — the CA's own (RSA, EC, ED25519, ED448, ML-DSA-44/65/87)."),
 }, description="Delegated OCSP responder certificate (`OCSP_DELEGATED_RESPONDER`).")
 
 CA_CERTIFICATE = _obj({
@@ -145,8 +145,9 @@ CERTIFICATE_AUTHORITY = _obj({
     "name": _str("Display name, unique among non-revoked CAs."),
     "common_name": _str("Subject Common Name."),
     "serial_number": _str("Serial number (hex)."),
-    "key_type": _str("RSA, EC, ED25519 or ED448."),
-    "key_size": _int("Key size in bits (256 for Ed25519, 456 for Ed448)."),
+    "key_type": _str("RSA, EC, ED25519, ED448, ML-DSA-44, ML-DSA-65 or ML-DSA-87."),
+    "key_size": _int("Key size in bits (256 for Ed25519, 456 for Ed448; for ML-DSA the public key's "
+                     "length — 10496, 15616 or 20736)."),
     "key_backend": _str("`software` (Fernet-encrypted key) or `softhsm` (PKCS#11 token).",
                         enum=["software", "softhsm"]),
     "is_root": _bool(),
@@ -194,8 +195,9 @@ CERTIFICATE = _obj({
     "serial_number": _str("Serial number (hex)."),
     "common_name": _str(),
     "ca_id": _int("Issuing CA."),
-    "key_type": _str("RSA, EC, ED25519 or ED448."),
-    "key_size": _int(),
+    "key_type": _str("RSA, EC, ED25519, ED448, ML-DSA-44/65/87, or — for a directly created "
+                     "certificate — ML-KEM-768 / ML-KEM-1024."),
+    "key_size": _int("Key size in bits; for the post-quantum algorithms the public key's length."),
     "not_before": ISO_DATETIME,
     "not_after": ISO_DATETIME,
     "days_until_expiry": _int(nullable=True),

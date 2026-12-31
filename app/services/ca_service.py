@@ -10,9 +10,9 @@ from ..extensions import db
 from ..models.ca import CertificateAuthority
 from .crypto_utils import encrypt_private_key, decrypt_private_key, key_info
 from .policy import (enforce_key_strength, enforce_public_key_strength,
-                     bounded_not_after, build_subject)
+                     bounded_not_after, build_subject, public_key_of)
 from .keybackend import get_backend, backend_for_ca, default_backend_name
-from . import certificate_policies, name_constraints
+from . import certificate_policies, name_constraints, pqc
 from ..models.ca_certificate import CaCertificate
 
 
@@ -60,7 +60,7 @@ def create_root_ca(name, subject_attrs, key_type, key_size, validity_days, passp
     label = _key_label()
     public_key, key_ref = kb.generate_ca_key(
         key_type, key_size, label=label, secret=passphrase)
-    key_type, key_size = key_info(public_key)  # canonical (Edwards keys have a fixed size)
+    key_type, key_size = key_info(public_key)  # canonical (Edwards and ML-DSA keys have a fixed size)
 
     subject = build_subject(subject_attrs)
     now = datetime.now(timezone.utc)
@@ -462,7 +462,7 @@ def import_alternate_certificate(ca, cert_pem, created_by=None):
     except Exception:
         raise ValueError("Failed to parse certificate PEM. Ensure it is a valid PEM-encoded certificate.")
     ca_cert = x509.load_pem_x509_certificate(ca.certificate_pem.encode())
-    same_key = cert.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo) == \
+    same_key = public_key_of(cert).public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo) == \
         ca_cert.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
     if not same_key:
         raise ValueError("The certificate's public key does not match this CA's key.")
@@ -540,7 +540,12 @@ def detect_parent_ca(cert_pem):
 
 
 def _load_import_private_key(key_bytes, key_passphrase=None):
-    """Parse an (optionally encrypted) PEM private key with friendly errors."""
+    """Parse an (optionally encrypted) PEM private key with friendly errors.
+
+    F23: an ML-DSA key is read in its seed form (RFC 9881). The seed + expanded
+    key form OpenSSL writes by default is converted on the way in
+    (`pqc.seed_form`, unencrypted keys only — an encrypted one cannot be looked
+    into); the expanded-key-only form has no seed to recover and is refused."""
     password = key_passphrase.encode() if key_passphrase else None
     try:
         private_key = serialization.load_pem_private_key(key_bytes, password=password)
@@ -548,17 +553,30 @@ def _load_import_private_key(key_bytes, key_passphrase=None):
         if password is None:
             raise ValueError("The private key is encrypted. Provide its passphrase in the key passphrase field.")
         raise ValueError("The private key is not encrypted. Leave the key passphrase empty.")
-    except Exception:
-        if password is not None:
-            raise ValueError("Could not decrypt the private key. Check the key passphrase.")
-        raise ValueError("Failed to parse private key PEM. Ensure it is a valid PEM-encoded private key.")
+    except Exception as exc:
+        converted = pqc.seed_form(key_bytes) if password is None else None  # ValueError: expanded-only
+        if converted is None:
+            if password is not None and "password" in str(exc).lower():
+                raise ValueError("Could not decrypt the private key. Check the key passphrase.")
+            if password is not None:
+                # The library did not call it a wrong passphrase: the decrypted
+                # data is not something it reads — typically an ML-DSA key in
+                # OpenSSL's default seed + expanded form.
+                raise ValueError("Could not read the private key. " + pqc.ENCRYPTED_FORM_HINT)
+            raise ValueError("Failed to parse private key PEM. Ensure it is a valid PEM-encoded private key.")
+        try:
+            private_key = serialization.load_pem_private_key(converted, password=None)
+        except Exception:
+            raise ValueError("Failed to parse private key PEM. Ensure it is a valid PEM-encoded private key.")
 
-    enforce_public_key_strength(private_key.public_key())  # F5/G4-3: RSA, EC P-256/384/521, Ed25519, Ed448
+    # F5/G4-3/F23: RSA, EC P-256/384/521, Ed25519, Ed448, ML-DSA-44/65/87
+    enforce_public_key_strength(private_key.public_key())
     return private_key
 
 
 def _key_info_from_public(public_key):
-    return key_info(public_key)  # F5: RSA, EC P-256/384/521, Ed25519, Ed448; else ValueError
+    # F5/F23: RSA, EC P-256/384/521, Ed25519, Ed448, ML-DSA-44/65/87; else ValueError
+    return key_info(public_key)
 
 
 def ensure_name_available(name):
@@ -598,8 +616,9 @@ def _import_ca_object(name, cert, private_key, passphrase, parent_id=None):
 
     # PKI-7: enforce the key-strength floor on import too (generation and CSR
     # signing already do), so a weak CA (e.g. RSA-1024 or an off-list curve)
-    # cannot enter the trust hierarchy via the import path.
-    enforce_public_key_strength(cert.public_key())
+    # cannot enter the trust hierarchy via the import path. An algorithm the
+    # library has no code for (SLH-DSA, ...) is the same refusal, not a 500.
+    enforce_public_key_strength(public_key_of(cert))
 
     # Key-cert match (validate the material before database constraints)
     if private_key is not None:
@@ -838,6 +857,8 @@ def export_ca_pkcs12(ca, passphrase, export_password):
 
     _refuse_if_not_exportable(
         ca, "This CA was imported without its private key; PKCS#12 export is not possible.")
+    if not pqc.pkcs12_capable(ca.key_type):  # F23: pyca would raise a TypeError
+        raise ValueError(pqc.PKCS12_REFUSAL.format(key_type=ca.key_type))
     if not export_password:
         raise ValueError("An export password is required for PKCS#12.")
 
@@ -876,7 +897,9 @@ def import_pkcs12(name, p12_bytes, p12_password, passphrase, parent_id=None,
     try:
         key, cert, additional = pkcs12.load_key_and_certificates(p12_bytes, password)
     except Exception:
-        raise ValueError("Could not open the PKCS#12 file: wrong password or not a valid PKCS#12 bundle.")
+        raise ValueError("Could not open the PKCS#12 file: wrong password, not a valid PKCS#12 bundle, "
+                         "or a key type PKCS#12 import does not cover (an ML-DSA CA is imported "
+                         "from its PEM certificate and key).")
 
     if key is not None:
         enforce_public_key_strength(key.public_key())  # F5/G4-3: the same allow-list as the PEM path

@@ -62,7 +62,7 @@
             <td>{{ ca.common_name }}</td>
             <td>{{ "Root" if ca.is_root else "Intermediate" }}</td>
             <td>{{ status_badge(ca) }}</td>
-            <td class="text-nowrap">{{ ca.key_type }} {{ ca.key_size }}</td>
+            <td class="text-nowrap">{{ ca.key_display }}</td>
             <td class="text-nowrap">{{ ca.not_after.strftime('%Y-%m-%d') }}{{ expiry_badge(ca) }}</td>
             <td>{{ ca.certificates.count() }}</td>
             <td class="table-actions">

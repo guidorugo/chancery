@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, mldsa, padding, rsa
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from cryptography.x509.oid import NameOID
 from sqlalchemy import text
@@ -503,6 +503,40 @@ class TestOrdersAndValidation:
         c.post(c.serve(order2["authorizations"][0]), {})
         csr_b64, _ = c.csr("one.example.lan")
         assert c.post(order2["finalize"], {"csr": csr_b64}).get_json()["status"] == "valid"
+
+    def test_post_quantum_certificate_keys(self, app, client, db):
+        """F23: the order's CSR may carry an ML-DSA key (the account key stays a
+        JWS algorithm). An algorithm the library does not implement is a bad
+        CSR, not a server error, and leaves the order usable."""
+        der_enc, spki_fmt = serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+
+        def request(key, name):
+            return (x509.CertificateSigningRequestBuilder().subject_name(x509.Name([]))
+                    .add_extension(x509.SubjectAlternativeName([x509.DNSName(name)]), critical=False)
+                    .sign(key, None)).public_bytes(der_enc)
+
+        ca = _ca()
+        c = Client(client, ca.id); c.register()
+        order = c.order("pq.example.lan").get_json()
+        c.post(c.serve(order["authorizations"][0]), {})
+
+        # 1.3.101.112 (Ed25519) rewritten to 1.3.101.114: parses, but no library knows the key
+        ed = ed25519.Ed25519PrivateKey.generate()
+        spki = ed.public_key().public_bytes(der_enc, spki_fmt)
+        unknown = request(ed, "pq.example.lan").replace(
+            spki, spki.replace(bytes.fromhex("06032b6570"), bytes.fromhex("06032b6572")))
+        kind, body = _problem(c.post(order["finalize"], {"csr": jws.b64url_encode(unknown)}))
+        assert kind == "badCSR" and "Unsupported key algorithm" in body["detail"]
+
+        key = mldsa.MLDSA65PrivateKey.generate()
+        r = c.post(order["finalize"], {"csr": jws.b64url_encode(request(key, "pq.example.lan"))})
+        assert r.status_code == 200 and r.get_json()["status"] == "valid", r.get_json()
+        leaf = x509.load_pem_x509_certificates(c.get(r.get_json()["certificate"]).data)[0]
+        assert leaf.public_key().public_bytes(der_enc, spki_fmt) == key.public_key().public_bytes(der_enc, spki_fmt)
+        usage = leaf.extensions.get_extension_for_class(x509.KeyUsage).value
+        assert usage.digital_signature and not usage.key_encipherment     # RFC 9881: signature usages only
+        row = Certificate.query.filter_by(serial_number=format(leaf.serial_number, "x")).one()
+        assert (row.key_type, row.key_size, row.issuance_source) == ("ML-DSA-65", 15616, "acme")
 
     def test_profile_bounds_validity_and_usage(self, app, client, db):
         ca = _ca()

@@ -48,7 +48,7 @@
             </td>
             <td class="small text-nowrap">default {{ p.default_validity_days }}d{% if p.max_validity_days %}<br>max {{ p.max_validity_days }}d{% endif %}</td>
             <td class="small">
-                {% if p.allowed_key_types %}{{ p.allowed_key_types | join('/') }}{% else %}RSA/EC{% endif %}
+                {% if p.allowed_key_types %}{{ p.allowed_key_types | join(' / ') }}{% else %}any key type{% endif %}
                 {% if p.min_rsa_bits or p.max_rsa_bits %}<br>RSA {{ p.min_rsa_bits or '' }}–{{ p.max_rsa_bits or '' }}{% endif %}
                 {% if p.allowed_ec_sizes %}<br>EC {{ p.allowed_ec_sizes | join('/') }}{% endif %}
                 {% if p.allowed_san_types %}<br>SAN {{ p.allowed_san_types | join('/') | upper }}{% endif %}

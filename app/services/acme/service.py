@@ -18,7 +18,7 @@ from flask import current_app, has_request_context, url_for
 from ...extensions import db
 from ...models.acme import AcmeAccount, AcmeAuthorization, AcmeChallenge, AcmeEabKey, AcmeNonce, AcmeOrder
 from ...models.certificate import Certificate
-from .. import audit_service, cert_service, crl_service, csr_service, name_constraints, public_url
+from .. import audit_service, cert_service, crl_service, csr_service, name_constraints, policy, public_url
 from ..crypto_utils import decrypt_secret, encrypt_secret
 from . import dns01, jws, validation
 from .problem import AcmeProblem, error_object
@@ -478,6 +478,12 @@ def finalize(ca, account, order, payload):
         csr = x509.load_der_x509_csr(jws.b64url_decode(csr_b64))
     except (ValueError, AcmeProblem):
         raise AcmeProblem("badCSR", "The CSR is not valid DER.")
+    try:
+        # A key algorithm the library has no code for (SLH-DSA, ...) is a bad
+        # CSR, not a server error: the signature check would raise on it.
+        policy.public_key_of(csr)
+    except ValueError as exc:
+        raise AcmeProblem("badCSR", str(exc))
     if not csr.is_signature_valid:
         raise AcmeProblem("badCSR", "The CSR signature is invalid.")
     wanted = {i["value"] for i in order.identifiers}
