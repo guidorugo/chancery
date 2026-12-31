@@ -14,7 +14,10 @@ supersede the transition guidelines in SP 800-131A and NIST IR 8547:
                         bits, "including P-256 and Ed25519", is deprecated
     after 31 Dec 2027   those curves are disallowed; verifying a signature made
                         before that stays allowed as legacy use
-    after 31 Dec 2028   RSA and the larger curves (P-384, P-521) are deprecated
+    after 31 Dec 2028   RSA and the larger curves (P-384, P-521, Ed448) are
+                        deprecated
+    after 31 Dec 2032   quantum-vulnerable public-key algorithms are planned to
+                        be generally disallowed
     ML-DSA              acceptable throughout
 
 The joint US-government statement of the same day (*USG Follow-Up Joint

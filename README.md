@@ -375,7 +375,7 @@ P-384 and P-521 on an accelerated timeline:
 | Algorithm | NIST status |
 |-----------|-------------|
 | Elliptic curves smaller than 384 bits — **P-256**, **Ed25519** | **deprecated now**, disallowed after 31 December 2027 (a signature made until then stays verifiable) |
-| RSA 2048 and larger, P-384, P-521 | acceptable through 2028, deprecated from 2029 |
+| RSA 2048 and larger, P-384, P-521, Ed448 | acceptable through 2028, deprecated from 2029; planned to be disallowed, like every quantum-vulnerable public-key algorithm, after 31 December 2032 |
 | ML-DSA, ML-KEM | acceptable |
 
 Since 3.10.0 Chancery says so wherever a key is chosen or approved:
@@ -395,8 +395,9 @@ do not govern the key of a CA itself. NIST says it will update its page as
 research is assessed — the dates Chancery shows are the ones published on
 30 December 2026.
 
-For a new CA that must outlive 2027 the choices are P-384 or P-521 (which the
-HSM can hold) or ML-DSA (which it cannot — see below).
+For a new CA that must outlive 2027 the choices are RSA, P-384, P-521 or Ed448
+(which the HSM can hold, and which are deprecated from 2029) or ML-DSA (which
+the HSM cannot hold — see below).
 
 ## Post-quantum keys: ML-DSA and ML-KEM
 
