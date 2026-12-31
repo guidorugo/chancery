@@ -66,10 +66,12 @@ version. The release notes repeat them for the version that introduces each.
 | **3.7.0** | *(none — note only)* | Validity caps became three tiers and their defaults changed: leaf `MAX_CERT_VALIDITY_DAYS` 825 → **1825** (5y), a new `MAX_INTERMEDIATE_VALIDITY_DAYS` **3650** (10y), root `MAX_CA_VALIDITY_DAYS` 7305 → **7300** (20y). Existing certs/CAs are untouched (caps apply only at issuance). A default deployment now accepts longer leaves — set `MAX_CERT_VALIDITY_DAYS=825` to keep the old ceiling; intermediates are capped tighter (3650 vs the old 7305), so raise `MAX_INTERMEDIATE_VALIDITY_DAYS` if you issue intermediates beyond 10 years. |
 | **3.9.0** | *(none — note only)* | Post-quantum key types (ML-DSA-44/65/87 for CAs, certificates and CSRs; ML-KEM-768/1024 for directly created certificates) join the key-type dropdowns. Nothing changes for existing CAs or certificates and there is no setting to flip. Three things to know: a certificate profile that restricts key types keeps its explicit list, so tick the new types under *Preferences → Profiles* where you want them allowed; a post-quantum CA key is software-backed and exported as PEM (no SoftHSM, no PKCS#12); and an older image cannot work with post-quantum CAs or certificates, so rolling back after creating some means restoring the pre-upgrade backup, as for any rollback. See *Post-quantum keys* in the README. |
 | **3.10.0** | *(none — note only)* | Key-algorithm notices. P-256 and Ed25519 keys are now marked as deprecated — NIST's timeline of December 2026 deprecates elliptic curves smaller than 384 bits and disallows them after 31 December 2027: a warning on the key forms and on the *Sign CSR* and *Renew* pages, a *Deprecated algorithm* badge on CA and certificate pages. The *Create CA* form also says that an ML-DSA key cannot be kept in the HSM. Notices only: nothing is refused, no default changes, existing CAs and certificates are untouched, and the API accepts the same values as before. See *Deprecated key algorithms: P-256 and Ed25519* in the README. |
+| **3.11.0** | `flask keys check-passphrase --all` — only if the master passphrase was ever rotated with 3.9.1 or older | Opens every stored key and secret with the running passphrase (about a quarter of a second each, read-only) and lists the rows it does not open. A rotation by 3.9.1 or older could leave a CA key that was stored while it ran under the earlier passphrase; the check without `--all` opens one key of each kind and does not see it. Nothing to do when it ends with *OK*; otherwise see *A key left under an earlier passphrase* in the README. |
 
-Nothing since 2.11.0 has needed a one-time command: newer schema columns are
-populated by their migrations, and the audit hash chain (3.3.0) seals existing
-rows automatically on the first scheduler tick.
+Nothing since 2.11.0 has needed a one-time command that changes data: newer
+schema columns are populated by their migrations, the audit hash chain (3.3.0)
+seals existing rows automatically on the first scheduler tick, and the check
+under 3.11.0 only reads.
 
 ### Moving to 3.9.0 or later: check imported CA certificates first
 
@@ -217,13 +219,17 @@ recreate:
 docker compose exec -T -u app app flask keys rotate-passphrase --new-file - < secrets/master_passphrase.new
 mv secrets/master_passphrase.new secrets/master_passphrase
 docker compose up -d --force-recreate
-docker compose exec -u app app flask keys check-passphrase
+docker compose exec -u app app flask keys check-passphrase --all
 ```
 
 The full walk-through, including the `--dry-run` preview, is in the README under
 *Rotating the master passphrase*. From 3.9.2 the application stays usable while
 the command computes (about a second for each stored key); older versions kept
-the database write-locked for most of that time.
+the database write-locked for most of that time. From 3.11.0 `check-passphrase
+--all` opens every stored ciphertext instead of one of each kind (before that,
+run the command without the option). If the passphrase was ever rotated with
+3.9.1 or older, run it once: see *A key left under an earlier passphrase* in the
+README.
 
 ## Rollback
 
