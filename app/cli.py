@@ -509,10 +509,6 @@ def crl_refresh(refresh_all):
         if refresh_all or stale:
             try:
                 crl_service.generate_crl(ca, secret)
-            except crl_service.CrlPublishConflict:
-                # the stored CRL is the one another process has just published
-                click.echo(f"Skipped [{ca.id}] {ca.name}: another process regenerated its CRL at the same time")
-                continue
             except Exception as exc:
                 # One CA that cannot sign must not leave the CAs after it with a
                 # stale CRL (until 3.10.0 the command ended here, with a traceback).

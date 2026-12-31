@@ -360,10 +360,7 @@ _add(
     op("ca.generate_crl:POST", tag="Certificate Authorities", role="admin", summary="Generate a new CRL",
        description="Signs a fresh CRL now (the scheduler does this automatically before `nextUpdate`).",
        responses={200: ("The CA with the new `crl_number`.", "CertificateAuthorityDetail"), 400: "BadRequest",
-                  404: "NotFound",
-                  409: ("Other processes regenerated this CA's CRL at the same time, several times in a row; "
-                        "the stored CRL is theirs.", "Error"),
-                  500: "ServerError"}),
+                  404: "NotFound", 500: "ServerError"}),
 
     op("ca.reissue:POST", tag="Certificate Authorities", role="admin", summary="Re-issue the CA certificate for the same key",
        description="New serial and validity, identical subject, key and extensions, so every certificate the CA "

@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.x509.oid import CRLEntryExtensionOID
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 
 from ..extensions import db
 from ..models.ca import CertificateAuthority
@@ -23,14 +23,10 @@ REVOCATION_REASONS = {
     "aa_compromise": x509.ReasonFlags.aa_compromise,
 }
 
-#: How many CRLs `generate_crl` signs for one call before it gives up because
-#: other processes keep publishing one for the same CA in between.
-PUBLISH_ATTEMPTS = 5
-
-
-class CrlPublishConflict(RuntimeError):
-    """Other processes published a CRL for the same CA every time this one was
-    being signed. Nothing of this call was stored; the stored CRL is theirs."""
+#: How many times `generate_crl` signs a CRL without holding the database's
+#: write lock before it takes the lock first, because other processes keep
+#: publishing a CRL for the same CA in between (see its docstring).
+OPTIMISTIC_ATTEMPTS = 2
 
 
 def refresh_crl(ca, passphrase):
@@ -174,7 +170,7 @@ def generate_crl(ca, passphrase, validity_days=None, next_update=None):
     The database's write lock is not held while the CRL is signed (3.10.1).
     Up to 3.10.0 the first statement was the CRL-number increment, so the lock
     stayed through the key decryption and the signature; a pass over many CAs
-    left other writers only millisecond gaps. Now, per attempt:
+    left other writers only millisecond gaps. Now:
 
     1. read the CA's current CRL number, then the revocations — plain reads;
     2. sign the CRL with the next number — the slow part, nothing is locked;
@@ -183,11 +179,18 @@ def generate_crl(ca, passphrase, validity_days=None, next_update=None):
 
     When another process published a CRL for this CA after step 1, the UPDATE
     matches nothing: that CRL may list a revocation this one was signed
-    without, so this one is dropped and the call starts over from what is
-    stored by then. Two published CRLs therefore never share a number, a
-    stored CRL is only ever replaced by one that was read later, and a
-    revocation committed before the call is in the CRL that is stored when
-    the call returns. After `PUBLISH_ATTEMPTS` lost races: `CrlPublishConflict`.
+    without, so this one is dropped and the steps run again from what is
+    stored by then. After `OPTIMISTIC_ATTEMPTS` lost races the CA is plainly
+    being fought over, and the next CRL is made the way every CRL was made
+    until 3.10.0: the number is incremented first, which takes the write lock,
+    and the CRL is read, signed and stored under it. Nobody can publish in
+    between then, so the call always ends with its own CRL stored; the lock
+    is held for one signature, on a CA that several processes are refreshing
+    at the same moment, instead of for every signature of a pass.
+
+    Either way two published CRLs never share a number, a stored CRL is only
+    ever replaced by one that was read later, and a revocation committed
+    before the call is in the CRL that is stored when the call returns.
 
     The number must be read before the revocations, never after: read the
     other way round, a CRL signed from an old list could take the number that
@@ -201,9 +204,9 @@ def generate_crl(ca, passphrase, validity_days=None, next_update=None):
     if not ca.has_signing_key:
         raise ValueError("This CA was imported without its private key and cannot sign CRLs.")
     if ca.approval_status == "pending":
-        raise ValueError("This CA is awaiting dual-control approval and cannot sign CRLs yet.")
+        raise ValueError("This CA is pending dual-control approval and cannot sign CRLs yet.")
+
     if validity_days is None:
-        # PKI-1: configurable CRL validity window (default 7 days).
         try:
             from flask import current_app
             validity_days = current_app.config.get("CRL_VALIDITY_DAYS", 7)
@@ -214,17 +217,9 @@ def generate_crl(ca, passphrase, validity_days=None, next_update=None):
     authority_key_id = x509.AuthorityKeyIdentifier.from_issuer_subject_key_identifier(
         ca_cert.extensions.get_extension_for_oid(x509.oid.ExtensionOID.SUBJECT_KEY_IDENTIFIER).value)
 
-    if db.session.new or db.session.dirty or db.session.deleted:
-        db.session.flush()
-
-    for _attempt in range(PUBLISH_ATTEMPTS):
-        # 1. the number first, then the revocations (see the docstring)
-        stored = db.session.execute(
-            select(CertificateAuthority.crl_number).where(CertificateAuthority.id == ca_id)).scalar_one()
-        number = (stored or 0) + 1
+    def signed(number):
+        """The CRL numbered `number`, from the revocations as they are now."""
         revoked_entries = _revoked_entries(ca_id)
-
-        # 2. sign: nothing has been written, so nothing is locked
         now = datetime.now(timezone.utc)
         builder = (
             x509.CertificateRevocationListBuilder()
@@ -246,18 +241,29 @@ def generate_crl(ca, passphrase, validity_days=None, next_update=None):
                 critical=False,
             )
             builder = builder.add_revoked_certificate(revoked_builder.build())
+        return x509.load_der_x509_crl(backend_for_ca(ca).sign_crl(builder, ca, secret=passphrase))
 
-        crl_der = backend_for_ca(ca).sign_crl(builder, ca, secret=passphrase)
-        crl = x509.load_der_x509_crl(crl_der)
+    def pem(crl):
+        return crl.public_bytes(serialization.Encoding.PEM).decode()
 
+    this_ca = CertificateAuthority.id == ca_id
+    stored_number = select(CertificateAuthority.crl_number).where(this_ca)
+
+    if db.session.new or db.session.dirty or db.session.deleted:
+        db.session.flush()
+
+    for _attempt in range(OPTIMISTIC_ATTEMPTS):
+        # 1. the number first, then (inside `signed`) the revocations
+        stored = db.session.execute(stored_number).scalar_one()
+        # 2. sign: nothing has been written, so nothing is locked
+        crl = signed((stored or 0) + 1)
         # 3. publish: the only write, and only if the number read in step 1 is still the stored one
         unchanged = (CertificateAuthority.crl_number.is_(None) if stored is None
                      else CertificateAuthority.crl_number == stored)
         published = db.session.execute(
             update(CertificateAuthority)
-            .where(CertificateAuthority.id == ca_id, unchanged)
-            .values(crl_number=number,
-                    crl_pem=crl.public_bytes(serialization.Encoding.PEM).decode())
+            .where(this_ca, unchanged)
+            .values(crl_number=(stored or 0) + 1, crl_pem=pem(crl))
             .execution_options(synchronize_session=False)
         ).rowcount
         if published:
@@ -268,9 +274,29 @@ def generate_crl(ca, passphrase, validity_days=None, next_update=None):
         # transaction: end it, so the next signature is not made under the lock.
         db.session.rollback()
 
-    raise CrlPublishConflict(
-        f"The CRL of CA {ca_id} was regenerated by another process at the same time, "
-        f"{PUBLISH_ATTEMPTS} times in a row; the stored CRL is that process's. Try again.")
+    # Other processes keep publishing for this CA. Take the write lock first:
+    # from the increment to the commit nobody else can write, so this CRL
+    # cannot lose. A failure gives the lock back at once; there is nothing of
+    # the caller's to lose here, because a caller that came with uncommitted
+    # changes holds the lock already and wins its first attempt.
+    try:
+        db.session.execute(
+            update(CertificateAuthority)
+            .where(this_ca)
+            .values(crl_number=func.coalesce(CertificateAuthority.crl_number, 0) + 1)
+            .execution_options(synchronize_session=False))
+        crl = signed(db.session.execute(stored_number).scalar_one())
+        db.session.execute(
+            update(CertificateAuthority)
+            .where(this_ca)
+            .values(crl_pem=pem(crl))
+            .execution_options(synchronize_session=False))
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        raise
+    db.session.refresh(ca)
+    return crl
 
 
 def get_crl_pem(ca, passphrase):

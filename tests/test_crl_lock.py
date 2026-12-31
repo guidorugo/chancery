@@ -11,24 +11,26 @@ some of them failed with "database is locked".
 Now the CRL is signed first, from plain reads, and published with one short
 write that only goes through when nobody else published a CRL for that CA in
 the meantime (a compare-and-swap on the CRL number); otherwise it starts over
-from what is stored by then.
+from what is stored by then. A CA that several processes keep refreshing at
+the same moment is the one case left where the lock is taken first, after
+`OPTIMISTIC_ATTEMPTS` lost races, so that the call always ends with its own
+CRL stored.
 
 The lock exists between two connections, so these tests run on a database FILE
 with a second connection that gives up at once. The suite's in-memory database
 is one shared connection and cannot show a lock.
 """
 import sqlite3
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 import pytest
 from cryptography import x509
-from cryptography.hazmat.primitives import hashes, serialization
 
 from app import create_app
 from app.extensions import db as _db
 from app.models.audit_log import AuditLog
 from app.models.ca import CertificateAuthority
-from app.services import ca_service, cert_service, crl_service, crypto_utils, scheduler_service
+from app.services import ca_service, cert_service, crl_service, scheduler_service
 
 PASSPHRASE = "test-passphrase"
 
@@ -283,20 +285,89 @@ class TestConcurrentPublication:
         number, stored = _stored(root_id)
         assert number == before + 2 and serial in _serials(stored)
 
-    def test_it_gives_up_after_repeated_conflicts_and_leaves_nothing_locked(self, file_app, other, monkeypatch):
+    def test_a_lost_race_leaves_no_lock_behind_for_the_next_signature(self, file_app, other, monkeypatch):
+        """The write that lost changed nothing, but it opened a write
+        transaction. Unless that is ended, the second signature is made under
+        the lock after all."""
         root = _root()
         root_id, before = root.id, root.crl_number
+        seen = []
+
+        def meanwhile():
+            seen.append(other.publish_crl(root_id) if not seen else other.write())
+
+        calls = _while_signing(monkeypatch, meanwhile)
+        crl = crl_service.generate_crl(root, PASSPHRASE)
+        assert calls == [root_id, root_id]
+        assert seen == ["written", "written"]                 # published during the first, wrote during the second
+        assert _number(crl) == before + 2 == _stored(root_id)[0]
+
+    def test_a_ca_that_is_fought_over_gets_its_crl_under_the_lock_and_cannot_lose(self, file_app, other,
+                                                                                 monkeypatch):
+        """Another process publishes a CRL every time ours is being signed. The
+        first signatures are made without the lock, and lose. The next one
+        takes the lock first: the other process cannot publish in between, so
+        the call ends with its own CRL stored instead of giving up."""
+        root = _root()
+        leaf = _leaf(root, "fought.lock.example.com")
+        serial, root_id, before = int(leaf.serial_number, 16), root.id, root.crl_number
+        crl_service.revoke_certificate(leaf.id, "superseded", commit=True, refresh=False)
+        attempts = crl_service.OPTIMISTIC_ATTEMPTS
         calls = _while_signing(monkeypatch, lambda: other.publish_crl(root_id))
-        with pytest.raises(crl_service.CrlPublishConflict) as excinfo:
+        crl = crl_service.generate_crl(_db.session.get(CertificateAuthority, root_id), PASSPHRASE)
+        assert calls == [root_id] * (attempts + 1)
+        # the other process got through during each lock-free signature and was shut out during the last
+        assert other.outcomes == ["written"] * attempts + ["database is locked"]
+        assert _number(crl) == before + attempts + 1 and serial in _serials(crl)
+        number, stored = _stored(root_id)
+        assert number == before + attempts + 1 == _number(stored) and serial in _serials(stored)
+        assert other.write() == "written"                     # committed: nothing is left locked
+
+    def test_a_failure_under_the_lock_gives_the_lock_back_and_takes_no_number(self, file_app, other, monkeypatch):
+        root = _root()
+        root_id, before = root.id, root.crl_number
+        attempts = crl_service.OPTIMISTIC_ATTEMPTS
+        real = crl_service.backend_for_ca
+        calls = []
+
+        def backend_for(ca):
+            calls.append(ca.id)
+            if len(calls) > attempts:
+                raise RuntimeError("the token is gone")
+            assert other.publish_crl(root_id) == "written"
+            return real(ca)
+
+        monkeypatch.setattr(crl_service, "backend_for_ca", backend_for)
+        with pytest.raises(RuntimeError, match="the token is gone"):
             crl_service.generate_crl(root, PASSPHRASE)
-        assert "at the same time" in str(excinfo.value)
-        assert len(calls) == crl_service.PUBLISH_ATTEMPTS
-        assert other.outcomes == ["written"] * crl_service.PUBLISH_ATTEMPTS
-        # the other process's CRLs are what is stored, and the database is free
+        assert len(calls) == attempts + 1
+        assert other.write() == "written"                     # the lock was given back with the failure
         number, pem = other.one("SELECT crl_number, crl_pem FROM certificate_authorities WHERE id = ?", (root_id,))
-        assert number == before + crl_service.PUBLISH_ATTEMPTS
+        assert number == before + attempts                    # our increment went with the rollback
         assert pem == "published by the other process"
-        assert other.write() == "written"
+
+    @pytest.mark.parametrize("lock_free_attempts", [2, 0])
+    def test_both_ways_of_publishing_number_alike(self, file_app, other, monkeypatch, lock_free_attempts):
+        """With no lock-free attempt at all every CRL takes the lock first, as
+        until 3.10.0: same numbers, same content, and a CA whose number was
+        never set starts at 1 either way."""
+        monkeypatch.setattr(crl_service, "OPTIMISTIC_ATTEMPTS", lock_free_attempts)
+        root = _root()
+        leaf = _leaf(root, "alike.lock.example.com")
+        serial, root_id, before = int(leaf.serial_number, 16), root.id, root.crl_number
+        crl_service.revoke_certificate(leaf.id, "key_compromise", commit=True, refresh=False)
+        calls = _while_signing(monkeypatch, other.write)
+        crl = crl_service.generate_crl(_db.session.get(CertificateAuthority, root_id), PASSPHRASE)
+        assert _number(crl) == before + 1 and serial in _serials(crl)
+        assert other.outcomes == (["written"] if lock_free_attempts else ["database is locked"])
+        number, stored = _stored(root_id)
+        assert number == before + 1 == _number(stored) and serial in _serials(stored)
+        assert other.write("UPDATE certificate_authorities SET crl_number = NULL WHERE id = ?",
+                           (root_id,)) == "written"
+        _db.session.expire_all()
+        crl = crl_service.generate_crl(_db.session.get(CertificateAuthority, root_id), PASSPHRASE)
+        assert _number(crl) == 1 == _stored(root_id)[0]
+        assert len(calls) == 2
 
     def test_numbers_stay_consecutive_and_match_the_stored_crl(self, file_app, other):
         root = _root()
@@ -333,90 +404,3 @@ class TestUncommittedCallerState:
             _db.session.add(AuditLog(action="added_before_the_crl", username="test", ip_address="local"))
             crl_service.generate_crl(root, PASSPHRASE)
         assert other.one("SELECT COUNT(*) FROM audit_logs WHERE action = 'added_before_the_crl'")[0] == 1
-
-
-# --------------------------------------------------------------------------
-# the conflict nobody should ever see, answered plainly
-# --------------------------------------------------------------------------
-
-class TestRepeatedConflictIsReportedPlainly:
-
-    @staticmethod
-    def _always_conflicting(monkeypatch, only_for=None):
-        real = crl_service.generate_crl
-
-        def generate(ca, passphrase, **kwargs):
-            if only_for is None or ca.id == only_for:
-                raise crl_service.CrlPublishConflict(
-                    f"The CRL of CA {ca.id} was regenerated by another process at the same time, "
-                    "5 times in a row; the stored CRL is that process's. Try again.")
-            return real(ca, passphrase, **kwargs)
-
-        monkeypatch.setattr(crl_service, "generate_crl", generate)
-
-    def test_the_api_answers_409_with_the_reason(self, auth_admin, monkeypatch):
-        root = _root("Conflict Root")
-        self._always_conflicting(monkeypatch)
-        r = auth_admin.post(f"/ca/{root.id}/crl", headers={"Accept": "application/json"})
-        assert r.status_code == 409
-        assert "another process at the same time" in r.get_json()["error"]
-        assert AuditLog.query.filter_by(action="generate_crl").count() == 0
-
-    def test_the_page_says_so_instead_of_an_error(self, auth_admin, monkeypatch):
-        root = _root("Conflict Root")
-        self._always_conflicting(monkeypatch)
-        r = auth_admin.post(f"/ca/{root.id}/crl", follow_redirects=True)
-        assert r.status_code == 200
-        assert b"another process at the same time" in r.data
-        assert b"unexpected error" not in r.data
-
-    def test_a_public_download_serves_the_crl_the_others_stored(self, app, client, monkeypatch):
-        """The download found the stored CRL expired and tried to refresh it.
-        Losing every race means fresh CRLs were stored meanwhile: the answer is
-        the stored one, not the expired one the request had read."""
-        root = _root("Conflict Root")
-        key = crypto_utils.decrypt_private_key(root.private_key_enc, PASSPHRASE)
-        now = datetime.now(timezone.utc)
-        expired = (x509.CertificateRevocationListBuilder()
-                   .issuer_name(x509.load_pem_x509_certificate(root.certificate_pem.encode()).subject)
-                   .last_update(now - timedelta(days=9)).next_update(now - timedelta(days=2))
-                   .add_extension(x509.CRLNumber(root.crl_number), critical=False)
-                   .sign(key, hashes.SHA256()))
-        root.crl_pem = expired.public_bytes(serialization.Encoding.PEM).decode()
-        _db.session.commit()
-        real = crl_service.generate_crl
-
-        def generate(ca, passphrase, **kwargs):
-            real(ca, passphrase, **kwargs)              # what the other processes published meanwhile
-            raise crl_service.CrlPublishConflict("regenerated by another process at the same time")
-
-        monkeypatch.setattr(crl_service, "generate_crl", generate)
-        r = client.get(f"/public/crl/{root.id}.crl")
-        assert r.status_code == 200
-        served = x509.load_der_x509_crl(r.data)
-        assert served.next_update_utc > datetime.now(timezone.utc)
-        number, stored = _stored(root.id)
-        assert _number(served) == number == _number(stored) == _number(expired) + 1
-        assert r.headers["Cache-Control"] != "public, max-age=0"
-        assert AuditLog.query.filter_by(action="crl_refreshed").count() == 0     # it was not this request's refresh
-
-    def test_the_cli_skips_that_ca_and_refreshes_the_rest(self, app, monkeypatch):
-        first, second = _root("Conflict Root A"), _root("Conflict Root B")
-        self._always_conflicting(monkeypatch, only_for=first.id)
-        r = app.test_cli_runner().invoke(args=["crl", "refresh", "--all"])
-        assert r.exit_code == 0, r.output
-        assert f"Skipped [{first.id}] Conflict Root A" in r.output
-        assert f"Refreshed CRL for [{second.id}] Conflict Root B" in r.output
-        assert "1 CRL(s) refreshed" in r.output
-
-    def test_the_scheduler_audits_it_and_goes_on_with_the_next_ca(self, app, monkeypatch):
-        first, second = _root("Conflict Root A"), _root("Conflict Root B")
-        app.config["CRL_REFRESH_BEFORE_DAYS"] = 8
-        try:
-            self._always_conflicting(monkeypatch, only_for=first.id)
-            result = scheduler_service.job_crl_refresh(datetime.now(timezone.utc).replace(tzinfo=None))
-        finally:
-            app.config["CRL_REFRESH_BEFORE_DAYS"] = 2
-        assert result["failed"] == [first.id] and result["refreshed"] == [second.id]
-        row = AuditLog.query.filter_by(action="crl_refresh_failed").one()
-        assert "another process at the same time" in row.details
