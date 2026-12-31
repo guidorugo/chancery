@@ -1,9 +1,14 @@
 # Base image pinned by digest (H2). python:3.14.11-alpine3.25 (Alpine 3.25.1).
+# The tag names the Alpine release on purpose (3.9.2): `3.14-alpine` follows
+# Alpine's newest release, so a digest refresh of it can be an Alpine minor
+# upgrade (3.24 -> 3.25 happened that way in 3.9.1). `3.14-alpine3.25` stays on
+# one release; moving to the next Alpine release is a deliberate edit of the tag
+# in both FROM lines.
 # Alpine base (musl) replaces debian-slim: the Debian image carried ~200
 # unfixable ("won't fix" in stable) CVEs in Essential packages the app never
 # executes (perl, util-linux, glib2, ncurses, ...) — see IMAGE_VULN_SCAN_12-08-26.md.
 # Update via Dependabot (docker ecosystem) or re-resolve the tag's digest.
-FROM python:3.14-alpine@sha256:9d944bbbe74e157fd2489f44c5217fdf29c5edde90a11f1a99626570ae0ce193 AS builder
+FROM python:3.14-alpine3.25@sha256:9d944bbbe74e157fd2489f44c5217fdf29c5edde90a11f1a99626570ae0ce193 AS builder
 
 WORKDIR /build
 # build-base + libffi-dev let C extensions compile from sdist when a musllinux
@@ -15,7 +20,7 @@ COPY requirements.txt .
 # match a pinned sha256, and every dependency (incl. transitive) must be pinned.
 RUN pip install --no-cache-dir --require-hashes --prefix=/install -r requirements.txt
 
-FROM python:3.14-alpine@sha256:9d944bbbe74e157fd2489f44c5217fdf29c5edde90a11f1a99626570ae0ce193
+FROM python:3.14-alpine3.25@sha256:9d944bbbe74e157fd2489f44c5217fdf29c5edde90a11f1a99626570ae0ce193
 
 WORKDIR /app
 

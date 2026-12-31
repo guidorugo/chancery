@@ -697,7 +697,7 @@ pip install pytest
 python -m pytest tests/ -v
 ```
 
-The SoftHSM differential tests need `softhsm2` on the host (`apt install softhsm2`) and skip cleanly without it; CI installs it. The Docker image runs Python 3.14, so for full parity run the suite inside the pinned `python:3.14-alpine` base image rather than a host interpreter.
+The SoftHSM differential tests need `softhsm2` on the host (`apt install softhsm2`) and skip cleanly without it; CI installs it. The Docker image runs Python 3.14, so for full parity run the suite inside the pinned `python:3.14-alpine3.25` base image (the digest in the `Dockerfile`) rather than a host interpreter.
 
 ## CLI Commands
 
