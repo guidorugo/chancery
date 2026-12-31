@@ -52,6 +52,12 @@ class KeyBackend(ABC):
         token label for HSM). The private key must never be returned. `secret`
         is the encryption passphrase for the software backend; HSM ignores it."""
 
+    def supports_key_type(self, key_type) -> bool:
+        """Whether this backend can hold a CA key of `key_type`. The software
+        backend holds every type the application offers; the PKCS#11 backend
+        cannot hold the post-quantum ones (F23)."""
+        return True
+
     @abstractmethod
     def import_ca_key(self, private_key, *, label: str, secret=None):
         """Store an externally-provided private key. Returns key_ref."""

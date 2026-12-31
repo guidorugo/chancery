@@ -1088,6 +1088,100 @@ acceptable), *Authorize* with a `read` token → `GET /ca/` executes, a POST wit
 
 ---
 
+## F23. Post-quantum key types: ML-DSA and ML-KEM (shipped as v3.9.0)
+
+**Status.** Requested and implemented 2026-12-30, on top of the cryptography 51.0.1 bump
+(PR #226). Not part of the lettered plan of 14-09-26; recorded here like F20–F22.
+
+**Requested.** Offer the post-quantum key types the stack supports.
+
+**Verified.** Against cryptography 51.0.1 (bundled OpenSSL 4.1.1), SoftHSM 2.7.0 and,
+as the independent implementation, the OpenSSL 3.5 command line:
+
+- `cryptography.hazmat.primitives.asymmetric.mldsa` has ML-DSA-44/65/87 and `mlkem` has
+  ML-KEM-768/1024. There is no SLH-DSA, no ML-KEM-512 and no composite key; objects
+  carrying one parse, and `public_key()` raises `UnsupportedAlgorithm` (which is **not**
+  a `ValueError` — an uploaded SLH-DSA CSR was a 500 before this release).
+- X.509 builders sign with an ML-DSA key and `algorithm=None` (a digest is a
+  `ValueError`), for certificates, CSRs, CRLs and OCSP responses. An ML-KEM key is
+  accepted as a *subject* key and refused as a signer.
+- Private keys: pyca writes and reads the **seed** form of RFC 9881 §6 only. OpenSSL's
+  default output (`both`: seed + expanded key) and `priv-only` fail to load with the
+  generic "could not deserialize" error.
+- PKCS#12 serialisation of either family raises `TypeError`; loading an OpenSSL-made
+  ML-DSA `.p12` fails too.
+- SoftHSM lists no ML-DSA / ML-KEM mechanism. The asn1crypto re-assembly the HSM
+  backend uses is byte-exact for an RSA/EC/EdDSA-signed certificate with an ML-DSA or
+  ML-KEM subject key, so an HSM CA can issue for them.
+
+**Design.**
+
+- `app/services/pqc.py` owns the two tables (name → pyca classes, OID, stored
+  `key_size` = public key bits, NIST category), the three refusal messages, the Key
+  Usage rule and the OpenSSL key-form conversion. `crypto_utils.KEY_TYPES` gains the
+  three ML-DSA names — so every place a signature key is offered gets them — and
+  `CERTIFICATE_KEY_TYPES` adds the two ML-KEM names for the one form that can use them.
+- `generate_key(..., kem=False)` / `enforce_public_key_strength(..., kem=False)`: a KEM
+  key is accepted only where the caller says so, which is `create_certificate` and the
+  renewal of a certificate with an escrowed key. A CA, an in-app CSR and an uploaded
+  CSR refuse it with one sentence that says why.
+- No digest: `hash_for_key` / `signature_hash_name` answer `None`, the path Ed25519
+  already takes. `SIGNATURE_HASH_POLICY` is not consulted.
+- Key Usage (`pqc.key_usage`, applied after `profile_service.enforce` on all three
+  issuance paths): ML-DSA keeps `digitalSignature` / `contentCommitment` and drops the
+  rest; ML-KEM is `keyEncipherment` alone (RFC 9881 §5, RFC 9935 §5); a request left
+  with nothing usable is a 400. Profiles are not changed — the same *Web Server* profile
+  serves an RSA and an ML-DSA request and the certificate differs. The create and sign
+  pages disable the checkboxes the selected key cannot carry, from the same table.
+- CA import: `ca_service._load_import_private_key` falls back to `pqc.seed_form`, which
+  turns an unencrypted `both`-form key into the seed form (the key/certificate match
+  that follows catches a seed that does not belong); an expanded-only key is refused
+  with the `openssl pkey … output_formats=seed-only` hint. An encrypted key cannot be
+  looked into, so it has to arrive in the seed form: one that decrypts to anything else
+  gets the same command with `-aes256`, and a wrong passphrase is still reported as
+  such.
+- `policy.public_key_of(obj)` wraps `obj.public_key()` so an algorithm the library does
+  not implement is a `ValueError` at every entry point (CSR upload, CA import, alternate
+  certificate import, ACME finalize → `badCSR`).
+- Key backend: `KeyBackend.supports_key_type`; `Pkcs11Backend` refuses generation and
+  import before a session is opened; `flask keys migrate-to-hsm` skips such CAs in a
+  bulk run and errors when one is named.
+- Models: `key_type` columns widen to 16 characters (SQLite does not enforce the
+  length, so no migration), `key_display` (no size for a parameter-set name) and
+  `pkcs12_exportable` properties. No new column, route, `to_dict` field, audit action,
+  environment variable or dependency.
+
+**Deliberately not done.**
+
+- **No hybrid / composite certificates.** The library has none and the IETF composite
+  drafts are not final. A migration is run with two hierarchies, or by cross-signing
+  (F11) between a classical and an ML-DSA CA — both work today.
+- **No ML-KEM through a CSR.** RFC 9883's statement of private-key possession (the
+  request is signed with a *separate* signature key whose certificate path the CA has
+  to validate) would be the way; it is a feature of its own.
+- **No post-quantum keys in the token.** It waits for SoftHSM (PKCS#11 3.2 mechanisms).
+- **No default changes.** The defaults stay RSA / EC; the new types are a choice.
+- The demo seeder is not extended.
+
+**Tests.** `tests/test_pq_keys.py` (helpers and policy, hierarchies in every mix, Key
+Usage under each built-in profile, renewal and re-key, CSR generate / upload / forged
+KEM request, CRL, direct and delegated OCSP, CA import incl. the OpenSSL key form, the
+encrypted forms and a chain bundle, unknown-algorithm objects, PKCS#12 refusals, the
+three forms against the central lists, OpenAPI enums), four cases in
+`tests/test_softhsm.py` (HSM RSA / EC / Ed25519 CAs issuing for ML-DSA and ML-KEM keys,
+an ML-DSA root over an HSM intermediate, refusals with nothing left in the token, the
+migration skip) and `test_post_quantum_certificate_keys` in `tests/test_acme.py` (an
+ML-DSA order; an unknown-algorithm CSR is `badCSR`).
+
+**Verification before tagging.** The three-step rule (venv suite, SoftHSM-inclusive
+suite on the pinned Alpine digest, hardened image boot test), plus OpenSSL 3.5 as the
+second implementation against the boot-test container: `openssl verify` over mixed
+chains, CRL and OCSP signature checks, an OpenSSL-generated ML-DSA CSR signed by
+Chancery, an OpenSSL-generated ML-DSA CA imported with its default key form, and an
+ML-KEM encapsulation against an issued certificate decapsulated with the escrowed key.
+
+---
+
 ## 4. Assessment findings folded into the plan
 
 Every code-level finding in `SECURITY_ASSESSMENT_29-08-26.md` now has a home in one

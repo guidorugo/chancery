@@ -33,7 +33,7 @@
             {% if can_rekey %}
             <div class="form-check mb-2">
                 <input class="form-check-input" type="checkbox" id="rekey" name="rekey" {% if cert.is_revoked %}checked{% endif %}>
-                <label class="form-check-label" for="rekey">Generate a new {{ cert.key_type }} {{ cert.key_size }} key (re-key)</label>
+                <label class="form-check-label" for="rekey">Generate a new {{ cert.key_display }} key (re-key)</label>
                 <div class="form-text">Unticked, the escrowed private key is kept so the deployed key material keeps working.</div>
             </div>
             {% else %}

@@ -13,7 +13,7 @@ from ..models.ca import CertificateAuthority
 from ..models.certificate import Certificate
 from ..responses import api_error, wants_json
 from ..services import (cert_service, crl_service, audit_service, dual_control_service,
-                        public_url, profile_service, listing)
+                        public_url, profile_service, listing, pqc)
 from ..services.filenames import content_disposition
 
 logger = logging.getLogger(__name__)
@@ -237,6 +237,8 @@ def _create_context():
         "profiles_json": profile_service.form_payload(profiles),
         "ca_allowed_json": {str(ca.id): ca.allowed_profile_ids for ca in cas},
         "selected_profile": profile_service.default_key(profiles),
+        # F23: the Key Usage checkboxes a post-quantum key type leaves available
+        "key_usage_limits": {t: [f"ku_{f}" for f in pqc.allowed_key_usages(t)] for t in pqc.ALL_TYPES},
     }
 
 

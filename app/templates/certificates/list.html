@@ -61,7 +61,7 @@
         <tr>
             <td><a href="{{ url_for('certificates.detail', cert_id=cert.id) }}" class="fw-semibold">{{ cert.common_name }}</a></td>
             <td><a href="{{ url_for('ca.detail', ca_id=cert.ca_id) }}">{{ cert.ca.name }}</a></td>
-            <td class="text-nowrap">{{ cert.key_type }} {{ cert.key_size }}</td>
+            <td class="text-nowrap">{{ cert.key_display }}</td>
             <td>{{ status_badge(cert) }}{{ renewal_badge(cert) }}</td>
             <td class="text-nowrap">{{ cert.not_after.strftime('%Y-%m-%d') }}{{ expiry_badge(cert) }}</td>
             <td class="table-actions">

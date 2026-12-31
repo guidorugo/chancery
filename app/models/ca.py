@@ -25,7 +25,8 @@ class CertificateAuthority(db.Model):
     private_key_enc = db.Column(db.LargeBinary, nullable=False)
     parent_id = db.Column(db.Integer, db.ForeignKey("certificate_authorities.id"), nullable=True)
     is_root = db.Column(db.Boolean, default=True)
-    key_type = db.Column(db.String(10), nullable=False)  # RSA or EC
+    # RSA, EC, ED25519, ED448, ML-DSA-44/65/87 (crypto_utils.KEY_TYPES)
+    key_type = db.Column(db.String(16), nullable=False)
     key_size = db.Column(db.Integer, nullable=False)
     not_before = db.Column(db.DateTime, nullable=False)
     not_after = db.Column(db.DateTime, nullable=False)
@@ -96,6 +97,19 @@ class CertificateAuthority(db.Model):
         """True only when the private key can be handed out (software + stored).
         HSM keys are non-extractable, so key/PKCS#12 export is refused."""
         return self.key_backend != "softhsm" and bool(self.private_key_enc)
+
+    @property
+    def pkcs12_exportable(self):
+        """`is_exportable` and a key type PKCS#12 can carry — a post-quantum
+        key is exported as PEM only (F23)."""
+        from ..services import pqc
+        return self.is_exportable and pqc.pkcs12_capable(self.key_type)
+
+    @property
+    def key_display(self):
+        """"RSA 4096", "EC 384", "ML-DSA-65" — the key as the pages show it."""
+        from ..services.crypto_utils import key_display
+        return key_display(self.key_type, self.key_size)
 
     @property
     def allowed_profile_ids(self):

@@ -6,7 +6,7 @@ from cryptography.hazmat.primitives import serialization
 from ..extensions import db
 from ..models.csr import CertificateSigningRequest
 from .crypto_utils import encrypt_private_key, generate_key, hash_for_key
-from .policy import build_subject, enforce_public_key_strength
+from .policy import build_subject, enforce_public_key_strength, public_key_of
 from . import san
 
 
@@ -17,7 +17,10 @@ def _build_san_extensions(san_list):
 
 def create_csr(subject_attrs, san_list=None, key_type="RSA", key_size=2048, passphrase=None,
                created_by=None, profile_id=None):
-    key = generate_key(key_type, key_size)  # G7-1: same policy floor as CA/certificate generation
+    # G7-1: same policy floor as CA/certificate generation. An ML-KEM type is
+    # refused here (F23): a request is signed with its own key, and a KEM key
+    # cannot sign.
+    key = generate_key(key_type, key_size)
     subject = build_subject(subject_attrs)
 
     builder = x509.CertificateSigningRequestBuilder().subject_name(subject)
@@ -79,9 +82,10 @@ def parse_csr(csr_pem):
 def import_csr(csr_pem, created_by=None, profile_id=None):
     subject_attrs, san_list = parse_csr(csr_pem)
     # G4-3: only supported key algorithms may enter the queue — a DSA or
-    # off-list CSR is refused here, not carried along as an unknown key.
-    enforce_public_key_strength(x509.load_pem_x509_csr(
-        csr_pem.encode() if isinstance(csr_pem, str) else csr_pem).public_key())
+    # off-list CSR is refused here, not carried along as an unknown key (and
+    # one the library cannot even parse, like SLH-DSA, is the same 400).
+    enforce_public_key_strength(public_key_of(x509.load_pem_x509_csr(
+        csr_pem.encode() if isinstance(csr_pem, str) else csr_pem)))
     cn = subject_attrs.get("commonName", subject_attrs.get("CN", "Unknown"))
 
     csr_model = CertificateSigningRequest(

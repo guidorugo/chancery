@@ -64,21 +64,27 @@
                         <div class="col-md-6">
                             <div class="mb-3">
                                 <label for="key_type" class="form-label">Key Type
-                                    <span class="field-info" data-bs-toggle="tooltip" title="RSA is widely compatible. EC (P-256/P-384/P-521) offers smaller keys with equivalent security. Ed25519/Ed448 are modern EdDSA keys for mTLS, SSH-style use and code signing (not browser TLS).">!</span>
+                                    <span class="field-info" data-bs-toggle="tooltip" title="RSA is widely compatible. EC (P-256/P-384/P-521) offers smaller keys with equivalent security. Ed25519/Ed448 are modern EdDSA keys for mTLS, SSH-style use and code signing (not browser TLS). ML-DSA is the post-quantum signature standard (FIPS 204) and needs ML-DSA capable clients.">!</span>
                                 </label>
                                 <select class="form-select" id="key_type" name="key_type">
                                     <option value="RSA">RSA</option>
                                     <option value="EC">EC</option>
                                     <option value="ED25519">Ed25519</option>
                                     <option value="ED448">Ed448</option>
+                                    <optgroup label="Post-quantum signatures (ML-DSA)">
+                                        <option value="ML-DSA-44">ML-DSA-44</option>
+                                        <option value="ML-DSA-65">ML-DSA-65</option>
+                                        <option value="ML-DSA-87">ML-DSA-87</option>
+                                    </optgroup>
                                 </select>
                                 <div class="form-text" id="ed_note" hidden>Ed25519 / Ed448 sign with EdDSA (no key size to choose). Browsers and Windows Schannel do not accept them for TLS server certificates — use them for mTLS between modern stacks (Go, OpenSSL 3, rustls), SSH-style use and code signing.</div>
+                                <div class="form-text" id="pq_note" hidden>ML-DSA (FIPS 204) is the post-quantum signature standard; 44 / 65 / 87 are its parameter sets (NIST security categories 2 / 3 / 5 — there is no key size to choose). Keys and signatures are several kilobytes, so certificates, CRLs and OCSP responses grow accordingly, and whoever verifies them needs an ML-DSA capable stack (OpenSSL 3.5 or newer, for example). Support in browsers and operating-system TLS is recent and uneven: test the clients you depend on. The certificate signed from this request carries signature Key Usages only.</div>
                             </div>
                         </div>
                         <div class="col-md-6">
                             <div class="mb-3">
                                 <label for="key_size" class="form-label">Key Size
-                                    <span class="field-info" data-bs-toggle="tooltip" title="For RSA: 2048, 3072 or 4096 bits. For EC: the curve size (256, 384 or 521). Fixed for Ed25519/Ed448.">!</span>
+                                    <span class="field-info" data-bs-toggle="tooltip" title="For RSA: 2048, 3072 or 4096 bits. For EC: the curve size (256, 384 or 521). Fixed for Ed25519/Ed448 and for the post-quantum algorithms, whose parameter set is part of the name.">!</span>
                                 </label>
                                 <select class="form-select" id="key_size" name="key_size">
                                     <option value="2048">2048</option>
@@ -156,12 +162,18 @@ function updateKeySizes() {
         keySizeSelect.add(new Option('256 (P-256)', '256'));
         keySizeSelect.add(new Option('384 (P-384)', '384'));
         keySizeSelect.add(new Option('521 (P-521)', '521'));
+    } else if (keyType.indexOf('ML-') === 0) {
+        // F23: the parameter set is part of the algorithm name; the server ignores key_size.
+        keySizeSelect.add(new Option('set by the algorithm', '0'));
+        keySizeSelect.disabled = true;
     } else {
         // F5: Edwards curves have a fixed size; the server ignores key_size for them.
         keySizeSelect.add(new Option(keyType === 'ED25519' ? '256 (fixed)' : '456 (fixed)', keyType === 'ED25519' ? '256' : '456'));
         keySizeSelect.disabled = true;
     }
     if (edNote) edNote.hidden = !(keyType === 'ED25519' || keyType === 'ED448');
+    var pqNote = document.getElementById('pq_note');
+    if (pqNote) pqNote.hidden = keyType.indexOf('ML-DSA-') !== 0;
 }
 
 // TMPL-1: binding moved off the inline onchange handler.

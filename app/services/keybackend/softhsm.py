@@ -29,6 +29,11 @@ CKM_EDDSA — no digest, exactly like pyca's `sign(key, None)`. EdDSA is
 deterministic, so certificates and CRLs are byte-identical to the software
 backend, like RSA. The throwaway key is cached per algorithm for the process
 (G5-2), and both objects of a generated pair carry the SKI as CKA_ID.
+
+Post-quantum (F23, 3.9.0): SoftHSM implements no ML-DSA / ML-KEM mechanism, so
+a post-quantum CA key is refused here at generation, import and migration
+(`supports_key_type`). Issuing *for* a post-quantum subject key is unaffected:
+the TBS bytes are reused as pyca wrote them, whatever key they describe.
 """
 import threading
 from datetime import datetime, timezone
@@ -43,6 +48,7 @@ from asn1crypto import algos, core
 
 from .base import KeyBackend, OcspResponseSpec
 from . import pkcs11_session
+from .. import pqc
 from ..crypto_utils import hash_for_key, signature_hash_name
 
 
@@ -68,6 +74,14 @@ class Pkcs11Backend(KeyBackend):
     name = "softhsm"
 
     # -- helpers -------------------------------------------------------------
+    def supports_key_type(self, key_type) -> bool:
+        return pqc.hsm_capable(key_type)
+
+    @staticmethod
+    def _refuse_unsupported(key_type):
+        if not pqc.hsm_capable(key_type):
+            raise ValueError(pqc.HSM_REFUSAL.format(key_type=key_type))
+
     def _ca_key_info(self, ca):
         """('RSA', None), ('EC', curve), ('ED25519', None) or ('ED448', None)
         from the CA's key_type/key_size columns — not the certificate, which
@@ -86,6 +100,7 @@ class Pkcs11Backend(KeyBackend):
                     f"EC key on an unsupported curve (size {ca.key_size}); the HSM "
                     "backend supports P-256, P-384, and P-521 only.")
             return "EC", curve_cls()
+        self._refuse_unsupported(ca.key_type)
         raise ValueError("Unsupported CA key type for the HSM backend.")
 
     def _throwaway_key(self, ca):
@@ -191,6 +206,7 @@ class Pkcs11Backend(KeyBackend):
         from pkcs11 import KeyType, Attribute
         from pkcs11.util.ec import encode_named_curve_parameters
 
+        self._refuse_unsupported(key_type)  # F23: before a session is even opened
         with pkcs11_session.session_scope() as session:
             if key_type == "RSA":
                 pub, _priv = session.generate_keypair(
@@ -265,6 +281,9 @@ class Pkcs11Backend(KeyBackend):
         from pkcs11.util.rsa import decode_rsa_private_key
         from pkcs11.util.ec import decode_ec_private_key
 
+        pq_name = pqc.name_of(private_key)
+        if pq_name is not None:
+            self._refuse_unsupported(pq_name)
         if isinstance(private_key, (ed25519.Ed25519PrivateKey, ed448.Ed448PrivateKey)):
             from pkcs11 import KeyType, ObjectClass
             key_type = "ED25519" if isinstance(private_key, ed25519.Ed25519PrivateKey) else "ED448"

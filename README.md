@@ -34,7 +34,7 @@ A web-based X.509 Certificate Authority management application built with Python
 - **CA certificate re-issue and cross-signing**: Re-issue a CA's certificate for the *same* key (new serial and validity, identical subject, key identifier and extensions — every certificate it ever issued keeps validating), or have another CA cross-sign it so relying parties that trust the other hierarchy can validate yours too. Previous and cross-signed certificates are kept as alternates, served at `/public/ca/<id>/alt/<alt_id>.crt`, and chains can be exported via either path (`?via=<alt_id>`). Externally issued cross-certificates can be imported. Both operations are CA-creation events under dual control
 - **Name Constraints**: A root or intermediate CA can carry an RFC 5280 Name Constraints extension (critical) — permitted and excluded subtrees as `DNS:example.com`, `IP:10.0.0.0/8`, `EMAIL:example.com`, `URI:example.com` — set at creation (Advanced) or read from an imported CA certificate. Chancery enforces them at issuance for the whole chain (SANs and a hostname-like Common Name; excluded wins), so a constrained CA can never sign a certificate that clients would reject
 - **Certificate Policies**: A CA can declare the policy OIDs it issues under, each with an optional CPS URL (Advanced → *Certificate policies*, or read from an imported CA certificate). They are stamped on the CA certificate and inherited by every certificate it issues; a certificate profile can declare its own list, which then wins. Shown on the CA and certificate pages and in the JSON API
-- **Key algorithms**: RSA (2048–8192), EC P-256/P-384/P-521, and — new in 2.20.0 — **Ed25519 / Ed448** for CAs, certificates and CSRs, in software or in the PKCS#11 token (EdDSA). Ed25519/Ed448 are for mTLS between modern stacks (Go, OpenSSL 3, rustls), SSH-style use and code signing; browsers and Windows Schannel do not accept them for TLS server certificates, and the forms say so. Any other algorithm (DSA, other curves) is refused everywhere — generation, CSR upload, signing and CA import. Signature digests can be matched to the key (`SIGNATURE_HASH_POLICY=match-curve`: SHA-384 for P-384, SHA-512 for P-521, a configurable digest for RSA)
+- **Key algorithms**: RSA (2048–8192), EC P-256/P-384/P-521, **Ed25519 / Ed448** (2.20.0) and — new in 3.9.0 — the **post-quantum** NIST algorithms: **ML-DSA-44 / 65 / 87** (FIPS 204 signatures) for CAs, certificates and CSRs, and **ML-KEM-768 / 1024** (FIPS 203 key encapsulation) for certificates the CA creates directly — see [Post-quantum keys](#post-quantum-keys-ml-dsa-and-ml-kem) for what works where. Classical CA keys live in software or in the PKCS#11 token (EdDSA included); post-quantum CA keys are software-only. Ed25519/Ed448 are for mTLS between modern stacks (Go, OpenSSL 3, rustls), SSH-style use and code signing; browsers and Windows Schannel do not accept them for TLS server certificates, and the forms say so. Any other algorithm (DSA, other curves, SLH-DSA, composite keys) is refused everywhere — generation, CSR upload, signing and CA import. Signature digests can be matched to the key (`SIGNATURE_HASH_POLICY=match-curve`: SHA-384 for P-384, SHA-512 for P-521, a configurable digest for RSA)
 - **Hardware-backed keys (SoftHSM/PKCS#11)**: Enabled by default — CA signing keys can be held in a PKCS#11 token so they never enter application memory and cannot be exported; selectable per-CA (software stays the default backend), with a one-way migration for existing CAs and a drop-in path to a real hardware HSM
 - **LDAP Login**: Optional LDAP/Active Directory authentication with group-to-role mapping and automatic user provisioning — configurable from the admin UI (Preferences → LDAP, with a live connection test) or via environment variables
 - **Dual control (four-eyes)**: Opt-in mode (`DUAL_CONTROL_ENABLED`) where no single admin can both request and approve issuance — direct certificate creation is disabled in favour of the CSR flow, a CSR's creator cannot sign it, and a new CA must be approved by a different admin before it can issue anything; kicks in automatically once the instance is genuinely multi-user (or LDAP is enabled), with the bootstrap `admin` account exempt from all three restrictions as break-glass (so e.g. an LDAP outage can never block issuance); a CA awaiting approval is shown as **Pending approval** rather than *Active* until a second admin approves it. Since 3.4.0 the same rule covers **user management**: an account another admin creates, a promotion to admin and an admin's password reset all wait for a *different* admin's approval, and an account created or reset by admin X cannot approve X's work for `DUAL_CONTROL_COOLDOWN_HOURS` (24), so nobody can mint their own second pair of eyes
@@ -51,11 +51,11 @@ The application implements the core PKCS (Public-Key Cryptography Standards) use
 |----------|----------------------|
 | **PKCS #1** | RSA keys and PKCS#1 v1.5 signatures (`sha256WithRSAEncryption`) |
 | **PKCS #5** | PBKDF2-HMAC-SHA256 key derivation (600k iterations) for private-key encryption at rest |
-| **PKCS #8** | Private-key serialization format for stored and exported keys |
+| **PKCS #8** | Private-key serialization format for stored and exported keys (ML-DSA / ML-KEM keys in their seed form, RFC 9881 / RFC 9935) |
 | **PKCS #9** | Attributes embedded in CSRs and PKCS#12 bundles |
 | **PKCS #10** | Certificate Signing Requests — creation, upload, and signing |
 | **PKCS #11** | Hardware token interface — the SoftHSM key backend (drop-in path to a real HSM) |
-| **PKCS #12** | Password-protected import/export bundles for CAs and certificates |
+| **PKCS #12** | Password-protected import/export bundles for CAs and certificates (classical keys; post-quantum keys are exported as PEM) |
 
 Fun fact: no software can claim *all* fifteen PKCS standards — #2 and #4 were
 withdrawn in the 1980s (merged into #1), and #13 (elliptic-curve cryptography)
@@ -198,7 +198,7 @@ The overlay enables `SESSION_COOKIE_SECURE=true`, `OCSP_URL_SCHEME=https`, `TRUS
 
 ### 1. Create a Root CA
 
-Go to **CAs > Create CA**, fill in the subject details, choose the key type (RSA 2048/3072/4096, EC P-256/P-384/P-521, or Ed25519/Ed448), and set validity.
+Go to **CAs > Create CA**, fill in the subject details, choose the key type (RSA 2048/3072/4096, EC P-256/P-384/P-521, Ed25519/Ed448, or the post-quantum ML-DSA-44/65/87), and set validity.
 
 ### 2. Issue a Certificate
 
@@ -347,6 +347,10 @@ nothing else is needed — the *Create CA* form simply offers HSM per-CA.
   set `KEY_BACKEND=softhsm` to make new CAs HSM-backed by default.
 - **The CA detail page** shows the **Key Protection** row (Software / HSM) and
   hides the key/PKCS#12 export for HSM CAs (they cannot be exported).
+- **Post-quantum CA keys stay in software**: SoftHSM implements no ML-DSA
+  mechanism, so the form disables the HSM choice for an ML-DSA CA and the
+  migration below skips such CAs. An HSM-held CA can still issue certificates
+  for ML-DSA and ML-KEM keys.
 - **Migrate existing CAs** into the token (one-way — back up any key you might
   need to export first; import a CA in software then migrate if you want it in
   the HSM):
@@ -356,6 +360,95 @@ nothing else is needed — the *Create CA* form simply offers HSM per-CA.
   docker compose exec -u app app flask keys migrate-to-hsm                   # migrate all (interactive confirmation)
   docker compose exec -u app app flask keys migrate-to-hsm --ca-id 3 --yes   # just one, unattended
   ```
+
+## Post-quantum keys: ML-DSA and ML-KEM
+
+Since 3.9.0 Chancery offers the two NIST post-quantum families its cryptography
+library implements (pyca/cryptography 51). They sit in the same *Key type*
+dropdowns as RSA, EC and Ed25519; there is no feature flag, and nothing changes
+for existing CAs or certificates.
+
+| Key type | Standard | What it is | Offered for |
+|----------|----------|------------|-------------|
+| `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87` | FIPS 204; X.509 profile RFC 9881 | Signatures (NIST security categories 2 / 3 / 5) | Root and intermediate CAs, certificates, generated and uploaded CSRs, renewal and re-key, CRLs and OCSP (the delegated responder takes the CA's algorithm), CA re-issue and cross-signing, ACME orders (through the CSR) |
+| `ML-KEM-768`, `ML-KEM-1024` | FIPS 203; X.509 profile RFC 9935 | Key encapsulation (categories 3 / 5) | Certificates made with **Create Certificate** only, and their renewal / re-key |
+
+How they behave:
+
+- **No size to pick.** The parameter set is the name, so the size selector is
+  disabled and the API ignores `key_size`. The `key_size` Chancery stores and
+  reports is the public key's length in bits: 10496 / 15616 / 20736 for ML-DSA,
+  9472 / 12544 for ML-KEM.
+- **No digest.** ML-DSA signs the message itself ("pure" ML-DSA, RFC 9881), as
+  Ed25519 does, so `SIGNATURE_HASH_POLICY` does not apply to an ML-DSA CA.
+- **Bigger objects.** An ML-DSA-65 certificate is about 5.7 kB where an RSA-2048
+  one is 1 kB; 3.3 kB of that is the signature (2.4 kB for ML-DSA-44, 4.6 kB for
+  ML-DSA-87), and every CRL and OCSP response an ML-DSA CA signs carries one.
+- **Mixed hierarchies work in every direction.** A classical root can sign an
+  ML-DSA intermediate, an ML-DSA CA can issue RSA / EC / Ed25519 certificates,
+  and a CA can be cross-signed between the two worlds — which is how a migration
+  with relying parties moving at different speeds is run. A chain is only as
+  strong as its weakest signature, though: it resists a quantum attacker when
+  *every* CA in it has an ML-DSA key.
+- **Key Usage follows the algorithm.** An ML-DSA certificate carries
+  `digitalSignature` (plus `contentCommitment` when asked for) and never an
+  encipherment or agreement usage; an ML-KEM certificate carries
+  `keyEncipherment` alone (RFC 9881 §5, RFC 9935 §5). A profile written for RSA
+  — *Web Server* lists `digitalSignature` + `keyEncipherment` — therefore yields
+  `digitalSignature` only for an ML-DSA key. The forms grey out the usages the
+  selected key type cannot carry, and a request that leaves nothing usable (an
+  ML-KEM key under *Client Auth*) is refused with the reason. Extended Key Usage
+  is not touched.
+- **ML-KEM is for certificates the CA creates.** A KEM key cannot sign, so it
+  cannot be a CA key and cannot produce a CSR (a request is signed with its own
+  key). *Create Certificate* generates and escrows the key; download it as PEM.
+  Such a certificate is for protocols that encrypt to a recipient's certificate
+  (CMS / S/MIME with `KEMRecipientInfo`). TLS does not use one: its ML-KEM key
+  exchange is ephemeral and needs no certificate.
+
+Limits — all inherited from the libraries, none of them a policy choice:
+
+- **Software backend only for CA keys.** SoftHSM implements no ML-DSA
+  mechanism, so a post-quantum CA key is a Fernet-encrypted software key: the
+  *Create CA* form disables the HSM option for these types, the API answers 400
+  for `key_backend=softhsm`, and `flask keys migrate-to-hsm` skips such CAs. An
+  HSM-held RSA / EC / EdDSA CA can still **issue** for ML-DSA and ML-KEM keys.
+- **No PKCS#12.** The library cannot write these keys into a PKCS#12 bundle, so
+  the certificate and the key are exported as PEM (the PKCS#12 controls are
+  replaced by a note; the API refuses the export). For the same reason an
+  ML-DSA CA is imported from its PEM certificate and key, not from a `.p12`.
+- **Private keys use the seed form** — the encoding RFC 9881 and RFC 9935
+  recommend: the 32 bytes (ML-DSA) or 64 bytes (ML-KEM) the whole key is derived
+  from — at rest and on export. CA import also accepts what
+  `openssl genpkey -algorithm ML-DSA-65` writes by default (seed plus expanded
+  key) and keeps the seed. A key stored as the *expanded key only* cannot be
+  imported, because the seed cannot be recovered from it, and an **encrypted**
+  key must already be in the seed form, since Chancery cannot look inside it.
+  OpenSSL writes that form when the option is on the command that writes the
+  key (re-encoding a seed-only key without it expands it again):
+
+  ```bash
+  openssl pkey -in ca.key -provparam ml-dsa.output_formats=seed-only -aes256 -out ca-seed.key
+  ```
+- **Not offered:** SLH-DSA (FIPS 205), ML-KEM-512 and composite / hybrid keys.
+  The library does not implement them; a CSR or CA certificate that uses one is
+  refused with *Unsupported key algorithm*.
+- **Profiles keep their key-type lists.** A profile that restricts key types
+  lists them explicitly, so one saved before 3.9.0 does not allow the new types
+  until you tick them under *Preferences → Profiles*. Profiles that allow any
+  key type (the built-ins, unless edited) accept them at once.
+
+Whoever verifies an ML-DSA certificate needs a stack that implements the final
+FIPS 204 algorithm and its RFC 9881 encoding. OpenSSL has it since 3.5; support
+in browsers and operating-system TLS stacks is recent and uneven, and no
+publicly trusted CA issues such certificates, so test the clients you depend on
+and keep a classical hierarchy for everything else. With OpenSSL 3.5 or newer:
+
+```bash
+openssl x509 -in cert.pem -noout -text | grep 'Public Key Algorithm'      # ML-DSA-65
+openssl verify -CAfile root.pem -untrusted intermediate.pem cert.pem
+openssl ocsp -issuer ca.pem -cert cert.pem -CAfile ca.pem -url http://localhost:5000/public/ocsp/1
+```
 
 ## Subscriber keys & escrow
 
@@ -495,7 +588,7 @@ curl -u admin:PASSWORD "http://localhost:5000/certificates/?status=expiring&page
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | GET | `/ca/` | List all Certificate Authorities |
-| GET, POST | `/ca/create` | Create or import a CA; `nc_permitted` / `nc_excluded` (one `DNS:`/`IP:`/`EMAIL:`/`URI:` entry per line) set Name Constraints; `certificate_policies` (one `OID [CPS URL]` per line) sets Certificate Policies |
+| GET, POST | `/ca/create` | Create or import a CA; `key_type` is `RSA`, `EC`, `ED25519`, `ED448` or `ML-DSA-44` / `-65` / `-87` (`key_size` is ignored for the last five; a post-quantum key needs `key_backend=software`); `nc_permitted` / `nc_excluded` (one `DNS:`/`IP:`/`EMAIL:`/`URI:` entry per line) set Name Constraints; `certificate_policies` (one `OID [CPS URL]` per line) sets Certificate Policies |
 | POST | `/ca/detect-parent` | Detect parent CA for an imported certificate (JSON response) |
 | GET | `/ca/<ca_id>` | View CA details |
 | POST | `/ca/<ca_id>/approve` | Approve a pending CA (dual control); while the mode is active the approver must not be the CA's creator |
@@ -518,11 +611,11 @@ curl -u admin:PASSWORD "http://localhost:5000/certificates/?status=expiring&page
 | Method | Endpoint | Role | Description |
 |--------|----------|------|-------------|
 | GET | `/certificates/` | Any | List certificates (admin sees all, CSR users see those issued from their own CSRs) |
-| GET, POST | `/certificates/create` | Admin | Issue a new certificate (disabled while dual control is active — use the CSR flow) |
+| GET, POST | `/certificates/create` | Admin | Issue a new certificate (disabled while dual control is active — use the CSR flow); `key_type` as for a CA plus `ML-KEM-768` / `ML-KEM-1024` |
 | GET | `/certificates/<cert_id>` | Any | View certificate details (CSR users: own only) |
 | GET, POST | `/certificates/<cert_id>/revoke` | Admin | Revoke a certificate |
 | GET, POST | `/certificates/<cert_id>/renew` | Admin | Issue a successor (F9): form/JSON fields `validity_days` (default: the original window), `rekey` (escrowed-key certificates only), `revoke_old` (reason `superseded`), `force` (renew again although a renewal exists — otherwise 409); JSON answers 201 with the new certificate plus `old_id`. Under dual control a CSR-lineage renewal counts as signing (requester ≠ renewer) and an escrowed-key renewal as direct creation |
-| GET, POST | `/certificates/<cert_id>/download` | Any (own) | Download certificate: `?format=pem\|der\|fullchain\|chain` via GET (`fullchain` = leaf → intermediates → root, `chain` = issuers only); `pkcs12` is **POST-only** with a `password` form field, so key material never appears in a URL; `fullchain`/`chain` accept `via=<alt_id>` to route through a cross-signed CA certificate |
+| GET, POST | `/certificates/<cert_id>/download` | Any (own) | Download certificate: `?format=pem\|der\|fullchain\|chain` via GET (`fullchain` = leaf → intermediates → root, `chain` = issuers only); `pkcs12` is **POST-only** with a `password` form field, so key material never appears in a URL (not available for ML-DSA / ML-KEM keys — use `download-key`); `fullchain`/`chain` accept `via=<alt_id>` to route through a cross-signed CA certificate |
 | POST | `/certificates/<cert_id>/download-key` | Admin | Download the escrowed private key (PEM, **POST-only**) |
 
 ```bash
@@ -544,7 +637,7 @@ curl -u admin:PASSWORD -X POST -o cert.key http://localhost:5000/certificates/1/
 | Method | Endpoint | Role | Description |
 |--------|----------|------|-------------|
 | GET | `/csr/` | Any | List CSRs (admin sees all, CSR users see own) |
-| GET, POST | `/csr/create` | Any | Create or import a CSR |
+| GET, POST | `/csr/create` | Any | Create or import a CSR (`key_type` as for a CA; an uploaded CSR may carry any of those keys) |
 | GET | `/csr/<csr_id>` | Any | View CSR details (CSR users can only view own) |
 | GET, POST | `/csr/<csr_id>/sign` | Admin | Sign a pending CSR |
 | POST | `/csr/<csr_id>/reject` | Admin | Reject a pending CSR |
@@ -621,7 +714,7 @@ Operational commands run through the Flask CLI inside the container. Run them **
 | `flask profiles list` / `export` / `import <file> [--replace]` | List certificate profiles, dump them as JSON, or import (upsert by key) |
 | `flask keys check-passphrase` | Verify the running `MASTER_PASSPHRASE` opens every kind of stored ciphertext |
 | `flask keys rotate-passphrase --new-file <path\|-> [--dry-run] [--yes]` | Re-wrap every stored key and secret under a new passphrase in one transaction (see *Rotating the master passphrase*) |
-| `flask keys migrate-to-hsm [--ca-id N] [--dry-run] [--yes]` | Move software-backed CA keys into the SoftHSM token (one-way). `--yes` skips the prompt only together with `--ca-id`; if the token fails the post-import signing check, the token object is removed and the software key is left untouched |
+| `flask keys migrate-to-hsm [--ca-id N] [--dry-run] [--yes]` | Move software-backed CA keys into the SoftHSM token (one-way). `--yes` skips the prompt only together with `--ca-id`; if the token fails the post-import signing check, the token object is removed and the software key is left untouched. A CA with a post-quantum (ML-DSA) key cannot go into the token: a bulk run skips it and says so, `--ca-id` on one is an error |
 | `flask users unlock <username>` | Clear a login lockout / failed-attempt counter from the shell — for when the locked account is the only admin and nobody can unlock it from the Users page |
 | `flask users reset-2fa <username>` | Clear a user's TOTP second factor (lost authenticator) and log out their sessions; they can enrol again. Break-glass for a locked-out sole admin (audited `totp_reset`) |
 | `flask users approve <username>` | Break-glass (dual control): approve a pending account or promotion from the shell, audited as `approve_user` by `cli` |
@@ -791,7 +884,8 @@ Flask App Factory (app/__init__.py)
 │   ├── LdapSettings               (single row; overrides LDAP_* env when saved)
 │   └── WebhookSettings            (single row; overrides WEBHOOK_* env when saved)
 ├── Services
-│   ├── crypto_utils               (Fernet/PBKDF2 key + secret encryption)
+│   ├── crypto_utils               (Fernet/PBKDF2 key + secret encryption; key generation for every algorithm)
+│   ├── pqc                        (post-quantum key types: ML-DSA, ML-KEM)
 │   ├── keybackend/                (software | softhsm PKCS#11 signing backends)
 │   ├── ca_service                 (CA creation, import/export, chains)
 │   ├── cert_service               (issuance, CSR signing, bundles, PKCS#12)

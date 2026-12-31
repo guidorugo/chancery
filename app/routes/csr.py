@@ -6,6 +6,7 @@ from flask import (
     request, current_app, Response, jsonify,
 )
 from flask_login import login_required, current_user
+from cryptography import x509
 
 from ..decorators import admin_required
 from ..extensions import db
@@ -13,7 +14,9 @@ from ..models.ca import CertificateAuthority
 from ..models.csr import CertificateSigningRequest
 from ..responses import api_error, wants_json
 from ..services import (csr_service, cert_service, audit_service, dual_control_service,
-                        public_url, profile_service, listing)
+                        public_url, profile_service, listing, pqc)
+from ..services.crypto_utils import key_info
+from ..services.policy import public_key_of
 
 logger = logging.getLogger(__name__)
 
@@ -188,8 +191,17 @@ def _sign_context(csr_model):
     profiles = profile_service.list_profiles(enabled_only=True)
     selected = (csr_model.profile.key if csr_model.profile and csr_model.profile.enabled
                 else profile_service.default_key(profiles))
+    # F23: an ML-DSA request limits the Key Usage its certificate can carry;
+    # the page shows that (the service enforces it either way).
+    try:
+        csr_key_type = key_info(public_key_of(x509.load_pem_x509_csr(csr_model.csr_pem.encode())))[0]
+    except Exception:
+        csr_key_type = None
+    limit = pqc.allowed_key_usages(csr_key_type)
     return {
         "csr": csr_model, "cas": cas,
+        "csr_key_type": csr_key_type,
+        "key_usage_limit": [f"ku_{f}" for f in limit] if limit else None,
         "ocsp_scheme": public_url.public_scheme(), "ocsp_server": public_url.public_host(),
         "profiles": profiles, "profiles_json": profile_service.form_payload(profiles),
         "ca_allowed_json": {str(ca.id): ca.allowed_profile_ids for ca in cas},

@@ -13,12 +13,19 @@
     </div>
     {% if cert.private_key_enc %}
     {# C3: PKCS#12 and Key export private-key material — POST-only, so nothing sensitive lands in a GET URL/log #}
+    {% if cert.pkcs12_exportable %}
     <form method="POST" action="{{ url_for('certificates.download', cert_id=cert.id) }}" class="d-inline-flex align-items-center">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <input type="hidden" name="format" value="pkcs12">
         <input type="password" name="password" placeholder="P12 password" required autocomplete="off" class="form-control form-control-sm me-1" style="width:11rem">
         <button type="submit" class="btn btn-sm btn-outline-primary">PKCS#12</button>
     </form>
+    {% else %}
+    {# F23: the library has no PKCS#12 encoding for a post-quantum key; the wrapper carries the reason (a disabled button shows no tooltip) #}
+    <span class="d-inline-block" tabindex="0" data-bs-toggle="tooltip" title="PKCS#12 is not available for {{ cert.key_type }} keys. Download the certificate and the key as PEM instead.">
+        <button type="button" class="btn btn-sm btn-outline-secondary" disabled>PKCS#12</button>
+    </span>
+    {% endif %}
     {% if current_user.is_admin %}
     <form method="POST" action="{{ url_for('certificates.download_key', cert_id=cert.id) }}" class="d-inline">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
@@ -43,7 +50,7 @@
                     {% call kv("Common Name") %}{{ cert.common_name }}{% endcall %}
                     {% call kv("Serial Number") %}<code style="word-break:break-all">{{ cert.serial_number }}</code>{% endcall %}
                     {% call kv("Issuing CA") %}<a href="{{ url_for('ca.detail', ca_id=cert.ca_id) }}">{{ cert.ca.name }}</a>{% endcall %}
-                    {% call kv("Key Type") %}{{ cert.key_type }} {{ cert.key_size }}{% endcall %}
+                    {% call kv("Key Type") %}{{ cert.key_display }}{% endcall %}
                     {% if cert.profile %}{% call kv("Profile") %}{{ cert.profile.name }}{% if cert.profile.is_custom %} <span class="text-body-secondary">(unrestricted)</span>{% endif %}{% endcall %}{% endif %}
                     {% set cps = cert.certificate_policies %}
                     {% if cps %}{% call kv("Certificate Policies") %}{% for p in cps %}<div><code>{{ p.oid }}</code>{% if p.cps_uri %} <a href="{{ p.cps_uri }}" rel="noopener" target="_blank">CPS</a>{% endif %}</div>{% endfor %}{% endcall %}{% endif %}

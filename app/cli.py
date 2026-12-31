@@ -55,6 +55,18 @@ def migrate_to_hsm(ca_id, dry_run, yes):
     if ca_id is not None:
         q = q.filter(CertificateAuthority.id == ca_id)
     cas = q.all()
+    backend = get_backend("softhsm")
+    # F23: the token cannot hold a post-quantum key. Naming such a CA is an
+    # error; a bulk run leaves it on the software backend and says so.
+    unsupported = [ca for ca in cas if not backend.supports_key_type(ca.key_type)]
+    if unsupported and ca_id is not None:
+        ca = unsupported[0]
+        raise click.ClickException(
+            f"[{ca.id}] {ca.name} has an {ca.key_type} key, which the HSM token cannot hold "
+            "(SoftHSM implements no ML-DSA mechanism); it stays on the software backend.")
+    for ca in unsupported:
+        click.echo(f"Skipping [{ca.id}] {ca.name}: an {ca.key_type} key cannot be held in the HSM token.")
+    cas = [ca for ca in cas if ca not in unsupported]
     if not cas:
         click.echo("No software-keyed CAs to migrate.")
         return
@@ -75,7 +87,6 @@ def migrate_to_hsm(ca_id, dry_run, yes):
         click.confirm("\nProceed with migration?", abort=True)
 
     secret = current_app.config["MASTER_PASSPHRASE"]
-    backend = get_backend("softhsm")
     migrated = 0
     for ca in cas:
         key = decrypt_private_key(ca.private_key_enc, secret)
