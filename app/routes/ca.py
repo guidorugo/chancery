@@ -676,6 +676,12 @@ def generate_crl(ca_id):
         if wants_json():
             return jsonify(ca.to_dict(detail=True))
         flash(f"CRL #{ca.crl_number} generated successfully.", "success")
+    except crl_service.CrlPublishConflict as e:
+        # Other processes published a CRL for this CA each time ours was being
+        # signed: nothing of ours was stored, theirs is current.
+        if wants_json():
+            return api_error(str(e), 409)
+        flash(str(e), "warning")
     except ValueError as e:
         if wants_json():
             return api_error(str(e), 400)

@@ -43,6 +43,16 @@ def _current_crl(ca):
                                      details={"trigger": "lazy", "crl_number": ca.crl_number},
                                      actor="system")
             db.session.commit()
+        except crl_service.CrlPublishConflict:
+            # Other processes have just published CRLs for this CA, one after the
+            # other: the stored CRL is theirs and current. Serve it, not the
+            # expired one read above (the rollback expires `ca`, so `crl_pem` is
+            # read again).
+            db.session.rollback()
+            try:
+                crl = x509.load_pem_x509_crl(ca.crl_pem.encode())
+            except Exception:
+                current_app.logger.exception("Cached CRL for CA %s is unreadable", ca.id)
         except Exception:
             db.session.rollback()
             current_app.logger.exception("Lazy CRL refresh failed for CA %s; serving the stale CRL", ca.id)

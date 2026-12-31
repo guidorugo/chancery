@@ -502,7 +502,12 @@ def crl_refresh(refresh_all):
             except Exception:
                 stale = True
         if refresh_all or stale:
-            crl_service.generate_crl(ca, secret)
+            try:
+                crl_service.generate_crl(ca, secret)
+            except crl_service.CrlPublishConflict:
+                # the stored CRL is the one another process has just published
+                click.echo(f"Skipped [{ca.id}] {ca.name}: another process regenerated its CRL at the same time")
+                continue
             _cli_audit("crl_refreshed", "ca", ca.id,
                        {"trigger": "cli", "all": refresh_all, "crl_number": ca.crl_number})
             db.session.commit()
