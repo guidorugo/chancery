@@ -135,7 +135,7 @@ EVENT_CATALOG = {
     ],
     "Scheduled": [
         ("crl_refreshed", "CRL refreshed (scheduler, lazy serve, or CLI)"),
-        ("crl_refresh_failed", "Scheduled CRL refresh failed"),
+        ("crl_refresh_failed", "CRL refresh failed (scheduler or CLI)"),
         ("certificate_expiring", "Certificate expiring soon (daily, once per certificate)"),
         ("certificate_expired", "Certificate expired (daily, once per certificate)"),
         ("ca_expiring", "CA expiring soon (daily, once per CA)"),
