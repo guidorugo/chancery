@@ -30,6 +30,18 @@ def _cli_audit(action, target_type, target_id=None, details=None):
                              details=details, actor="cli")
 
 
+def _read_secret_input(path):
+    """The text of PATH, or of standard input when PATH is ``-``.
+
+    UTF-8 either way, which is how the app itself reads a ``*_FILE`` secret —
+    a passphrase must decode to the same characters here as it will at the
+    next start. `click.open_file` is Click's own way to take ``-`` as a
+    standard stream; `click.get_text_stream`, which the stdin branch called
+    until 3.9.1, is deprecated since Click 8.5 and removed in 9.0."""
+    with click.open_file(path, "r", encoding="utf-8") as fh:
+        return fh.read()
+
+
 @keys_cli.command("migrate-to-hsm")
 @click.option("--ca-id", type=int, default=None,
               help="Migrate only this CA (default: every software-keyed CA).")
@@ -163,11 +175,7 @@ def rotate_passphrase(new_file, dry_run, yes):
     """
     from .services import passphrase_service
     current = current_app.config["MASTER_PASSPHRASE"]
-    if new_file == "-":
-        raw = click.get_text_stream("stdin").read()
-    else:
-        with open(new_file, "r", encoding="utf-8") as fh:
-            raw = fh.read()
+    raw = _read_secret_input(new_file)
     try:
         new = passphrase_service.validate_new_passphrase(raw, current)
     except passphrase_service.PassphraseError as exc:
@@ -438,11 +446,7 @@ def reset_password_user(username, new_file):
         raise click.ClickException(f"No user named {username!r}.")
     if not user.has_usable_password():
         raise click.ClickException(f"{username!r} is a directory (LDAP) account; its password is not managed here.")
-    if new_file == "-":
-        raw = click.get_text_stream("stdin").read()
-    else:
-        with open(new_file, "r", encoding="utf-8") as fh:
-            raw = fh.read()
+    raw = _read_secret_input(new_file)
     new_password = raw.rstrip("\r\n")
     min_len = current_app.config.get("MIN_PASSWORD_LENGTH", 12)
     if len(new_password) < min_len:
