@@ -95,7 +95,8 @@ SUBJECT_FIELDS = [
 
 _KEY_TYPE_NOTE = ("Key algorithm. Ed25519/Ed448 are refused by browsers and Windows Schannel for TLS "
                   "server certificates. `ML-DSA-44`/`-65`/`-87` are post-quantum signature keys "
-                  "(FIPS 204, RFC 9881): software key backend only, no PKCS#12 export, and the "
+                  "(FIPS 204, RFC 9881): software key backend (the HSM backend takes one only where "
+                  "the server's PKCS#11 module has ML-DSA — experimental), no PKCS#12 export, and the "
                   "relying party needs an ML-DSA capable stack (OpenSSL 3.5 or newer, for one).")
 # 3.10.0: what the forms show as a warning, for the API user. Accepted all the same.
 _DEPRECATION_NOTE = ("EC 256 (P-256) and `ED25519` are deprecated in NIST's transition timeline of "

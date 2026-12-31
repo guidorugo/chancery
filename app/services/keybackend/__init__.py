@@ -68,7 +68,22 @@ def hsm_available() -> bool:
     return bool(cfg.get("PKCS11_USER_PIN")) and bool(module) and os.path.exists(module)
 
 
+def hsm_holds(key_type) -> bool:
+    """Whether a NEW CA key of `key_type` can be created in the HSM on this
+    server: the backend is configured (`hsm_available`) and its module can hold
+    the type. Experimental branch: for ML-DSA the answer comes from the token's
+    mechanism list; for the classical types it is `hsm_available()`. Used by
+    the forms and notices, never as the guard — `Pkcs11Backend` refuses on its
+    own."""
+    if not hsm_available():
+        return False
+    try:
+        return bool(get_backend("softhsm").supports_key_type(key_type))
+    except Exception:
+        return False
+
+
 __all__ = [
     "KeyBackend", "OcspResponseSpec", "get_backend", "backend_for_ca",
-    "default_backend_name", "hsm_available",
+    "default_backend_name", "hsm_available", "hsm_holds",
 ]

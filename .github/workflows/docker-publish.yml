@@ -48,6 +48,57 @@ jobs:
       - name: Dependency vulnerability audit (pip-audit, I2)
         run: pip-audit --requirement requirements.txt --desc
 
+  softhsm-ml-dsa:
+    # EXPERIMENTAL BRANCH `experimental/softhsm-ml-dsa` (written with an AI coding
+    # assistant, not a release). The `test` job above runs against Ubuntu's
+    # SoftHSM release, which has no ML-DSA, so the tests that need an ML-DSA key
+    # in the token skip there. This job builds SoftHSM from the pinned upstream
+    # commit (the `softhsm-build` stage of the Dockerfile), runs the HSM tests
+    # against that module, then builds the whole image and checks the module
+    # inside it.
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build SoftHSM from the pinned upstream commit
+        run: docker build --target softhsm-build -t chancery-softhsm-build .
+
+      - name: Run the HSM tests against that module (ML-DSA tests must run, not skip)
+        run: |
+          docker run --rm -e CHANCERY_REQUIRE_ML_DSA_TOKEN=1 -e PYTHONDONTWRITEBYTECODE=1 \
+            -v "$PWD:/w:ro" chancery-softhsm-build sh -ec '
+              apk add -q --no-cache libffi-dev
+              install -D -m 0755 /out/usr/lib/softhsm/libsofthsm2.so /usr/lib/softhsm/libsofthsm2.so
+              install -D -m 0755 /out/usr/bin/softhsm2-util /usr/bin/softhsm2-util
+              install -D -m 0644 /out/etc/softhsm2.conf /etc/softhsm2.conf
+              cp -r /w /work && cd /work
+              pip install -q --root-user-action=ignore --require-hashes -r requirements.txt
+              pip install -q --root-user-action=ignore --require-hashes -r requirements-ci.txt
+              python -m pytest tests/test_softhsm_ml_dsa.py tests/test_softhsm.py tests/test_pq_keys.py \
+                tests/test_algorithm_notices.py -q -p no:cacheprovider -rs
+            '
+
+      - name: Build the image and check the module inside it offers ML-DSA
+        run: |
+          docker build -t chancery-softhsm-ml-dsa .
+          docker run --rm --entrypoint sh chancery-softhsm-ml-dsa -ec '
+            mkdir -p /tmp/tokens
+            printf "directories.tokendir = /tmp/tokens\nobjectstore.backend = file\nlog.level = ERROR\n" > /tmp/softhsm2.conf
+            SOFTHSM2_CONF=/tmp/softhsm2.conf python -c "
+          import pkcs11
+          from pkcs11 import Mechanism
+          lib = pkcs11.lib(\"/usr/lib/softhsm/libsofthsm2.so\")
+          offered = set(lib.get_slots()[0].get_mechanisms())
+          assert {Mechanism.ML_DSA_KEY_PAIR_GEN, Mechanism.ML_DSA} <= offered, sorted(str(m) for m in offered)
+          print(len(offered), \"mechanisms, ML-DSA among them\")
+          "
+            cat /usr/share/licenses/softhsm/SOURCE
+          '
+
   image-rescan:
     # G17-2: the weekly schedule re-scans the PUBLISHED image, not just the
     # pins, so newly disclosed base-image CVEs surface between releases.

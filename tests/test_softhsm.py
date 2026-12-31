@@ -822,9 +822,18 @@ def test_post_quantum_root_signs_hsm_intermediate(app, db, hsm_config):
         x509.load_pem_x509_certificate(leaf.certificate_pem.encode()).verify_directly_issued_by(child_cert)
 
 
-def test_token_refuses_post_quantum_ca_keys(client, admin_user, app, db, hsm_config):
-    """SoftHSM has no ML-DSA mechanism: generation, import and migration are
-    refused with the reason, and nothing is left behind in the token."""
+@pytest.fixture
+def released_softhsm(monkeypatch):
+    """Experimental branch (ML-DSA in the token): the answer of every SoftHSM
+    release — no ML-DSA — whatever module is installed, so the two tests below
+    hold on this branch's own module too. What a module WITH ML-DSA does is in
+    tests/test_softhsm_ml_dsa.py."""
+    monkeypatch.setattr(Pkcs11Backend, "ml_dsa_available", staticmethod(lambda: False))
+
+
+def test_token_refuses_post_quantum_ca_keys(client, admin_user, app, db, hsm_config, released_softhsm):
+    """A SoftHSM release has no ML-DSA mechanism: generation, import and migration
+    are refused with the reason, and nothing is left behind in the token."""
     from pkcs11 import Attribute, ObjectClass
 
     def private_objects():
@@ -867,7 +876,7 @@ def test_token_refuses_post_quantum_ca_keys(client, admin_user, app, db, hsm_con
         assert 'id="pkcs12_unavailable"' in page
 
 
-def test_migrate_to_hsm_leaves_post_quantum_cas_alone(app, db, hsm_config):
+def test_migrate_to_hsm_leaves_post_quantum_cas_alone(app, db, hsm_config, released_softhsm):
     with app.app_context():
         pq = ca_service.create_root_ca(
             name="Stay Software", subject_attrs={"CN": "Stay Software"}, key_type="ML-DSA-65", key_size=0,

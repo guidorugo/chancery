@@ -133,13 +133,16 @@ def _register_template_context(app):
 
     # 3.10.0 key-algorithm notices. Jinja GLOBALS, not a context processor: the
     # `_macros.html` macros that use them are imported without context.
-    from .services import algorithm_status
+    from .services import algorithm_status, keybackend
     app.jinja_env.globals.update(
         key_algorithm_notice=algorithm_status.notice,
         key_algorithm_notices=algorithm_status.form_table,
         key_algorithm_source_url=algorithm_status.SOURCE_URL,
         key_hsm_notice=algorithm_status.hsm_notice,
         key_hsm_pq_text=algorithm_status.HSM_PQ_TEXT,
+        # Experimental branch (ML-DSA in the token): what this server's HSM can hold.
+        key_hsm_pq_capable_text=algorithm_status.HSM_PQ_CAPABLE_TEXT,
+        hsm_holds=keybackend.hsm_holds,
     )
 
     @app.context_processor

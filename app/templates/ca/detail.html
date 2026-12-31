@@ -65,9 +65,17 @@
                         {% if ca.key_backend == 'softhsm' %}
                         <span class="badge bg-info text-dark">HSM (SoftHSM / PKCS#11)</span>
                         {% if ca.key_label %}<code class="ms-1">{{ ca.key_label }}</code>{% endif %}
+                        {# Experimental branch: an ML-DSA key in the token works only with a module that has the mechanism. #}
+                        {% if ca.key_type[:7] == 'ML-DSA-' %}
+                        {% if hsm_holds(ca.key_type) %}
+                        <span class="text-body-secondary" id="hsm_pq_experimental">&middot; experimental: needs a PKCS#11 module with ML-DSA (unreleased SoftHSM)</span>
+                        {% else %}
+                        <div class="alert alert-danger py-2 px-3 mt-2 mb-0 small" id="hsm_pq_unusable" role="alert"><i class="bi bi-exclamation-octagon-fill me-1" aria-hidden="true"></i>The PKCS#11 module of this server has no ML-DSA mechanism, so this CA cannot sign here. Its key was created by a module that has one (the experimental SoftHSM build); run that image to use this CA.</div>
+                        {% endif %}
+                        {% endif %}
                         {% else %}
                         Software (encrypted at rest)
-                        {% if key_hsm_notice(ca.key_type) %}<span class="text-body-secondary" id="hsm_pq_reason">&middot; {{ key_hsm_notice(ca.key_type) }}</span>{% endif %}
+                        {% if key_hsm_notice(ca.key_type) %}<span class="text-body-secondary" id="hsm_pq_reason">&middot; {{ key_hsm_notice(ca.key_type, hsm_holds(ca.key_type)) }}</span>{% endif %}
                         {% endif %}
                     {% endcall %}
                     {% call kv("Private Key") %}

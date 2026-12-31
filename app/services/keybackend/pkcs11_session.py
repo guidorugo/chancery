@@ -74,6 +74,19 @@ def session_scope():
             raise
 
 
+def mechanisms():
+    """The mechanisms the token's slot offers, as a set.
+
+    Experimental branch (ML-DSA in the token): this is how a module that can
+    hold ML-DSA keys is told from one that cannot. SoftHSM reports version 2.7
+    both for the 2.7.0 release and for the unreleased build that has ML-DSA, so
+    the version says nothing. C_GetMechanismList needs no session and no login.
+    """
+    label = current_app.config["PKCS11_TOKEN_LABEL"]
+    with _session_lock:
+        return set(_get_lib().get_token(token_label=label).slot.get_mechanisms())
+
+
 def resync():
     """Make this process read the token again.
 

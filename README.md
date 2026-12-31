@@ -1,5 +1,8 @@
 # Chancery
 
+> **Experimental branch `experimental/softhsm-ml-dsa` — not a Chancery release.**
+> This branch adds one thing to `master`: a CA's **ML-DSA key can be generated and kept in the HSM token**. No SoftHSM release has ML-DSA yet, so the image of this branch builds SoftHSM from a pinned, unreleased upstream commit. **The branch was written with an AI coding assistant (Claude Code)** at the maintainer's request. It exists to be compared with SoftHSM's own release when that arrives, and is not meant to be merged as it stands. Read [ML-DSA keys in the HSM](#ml-dsa-keys-in-the-hsm-experimental-branch) before using it.
+
 A web-based X.509 Certificate Authority management application built with Python and Flask.
 
 > **Formerly `cert-manager`** (renamed in 2.12.0, no relation to the Kubernetes project). Old GitHub URLs redirect; container images now publish to `ghcr.io/guidorugo/chancery`. Two on-disk identifiers deliberately keep the old name so existing deployments upgrade in place: the default SQLite filename (`cert-manager.db`) and the SoftHSM token label (`PKCS11_TOKEN_LABEL=cert-manager`).
@@ -349,10 +352,13 @@ nothing else is needed — the *Create CA* form simply offers HSM per-CA.
   set `KEY_BACKEND=softhsm` to make new CAs HSM-backed by default.
 - **The CA detail page** shows the **Key Protection** row (Software / HSM) and
   hides the key/PKCS#12 export for HSM CAs (they cannot be exported).
-- **Post-quantum CA keys stay in software**: SoftHSM implements no ML-DSA
-  mechanism, so the form disables the HSM choice for an ML-DSA CA and the
-  migration below skips such CAs. An HSM-held CA can still issue certificates
-  for ML-DSA and ML-KEM keys.
+- **Post-quantum CA keys**: no SoftHSM release implements an ML-DSA mechanism,
+  so with a released module the form disables the HSM choice for an ML-DSA CA.
+  *On this branch* the image carries a SoftHSM build that has ML-DSA, and the
+  form offers HSM for it — see
+  [ML-DSA keys in the HSM](#ml-dsa-keys-in-the-hsm-experimental-branch). The
+  migration below skips ML-DSA CAs either way. An HSM-held CA can issue
+  certificates for ML-DSA and ML-KEM keys whatever its own key type.
 - **Migrate existing CAs** into the token (one-way — back up any key you might
   need to export first; import a CA in software then migrate if you want it in
   the HSM):
@@ -362,6 +368,112 @@ nothing else is needed — the *Create CA* form simply offers HSM per-CA.
   docker compose exec -u app app flask keys migrate-to-hsm                   # migrate all (interactive confirmation)
   docker compose exec -u app app flask keys migrate-to-hsm --ca-id 3 --yes   # just one, unattended
   ```
+
+## ML-DSA keys in the HSM (experimental branch)
+
+*Only on the branch `experimental/softhsm-ml-dsa`. Written with an AI coding
+assistant (Claude Code). Not part of any release; no image of it is published.*
+
+**What this branch has that `master` does not**
+
+- The *Create CA* form and `POST /ca/create` accept **HSM** as Key Protection
+  for `ML-DSA-44`, `ML-DSA-65` and `ML-DSA-87`, for a root and for an
+  intermediate. The key pair is generated inside the token (`CKK_ML_DSA`,
+  non-extractable). Everything that CA signs is signed there with `CKM_ML_DSA`
+  — pure ML-DSA over the message, empty context, which is what RFC 9881
+  specifies for X.509: its own certificate, the certificates it issues (for any
+  subject key type), its CRLs, its OCSP responses or its delegated responder's
+  certificate, re-issued and cross certificates.
+- The image builds SoftHSM from one pinned upstream commit
+  (`softhsm/SoftHSMv2` `76219bb6…`, `main` as of 27 December 2026, 78 commits
+  after 2.7.0) instead of installing Alpine's `softhsm` 2.7.0 package. See the
+  first stage of the `Dockerfile`. The image carries the module and
+  `softhsm2-util` from that build; the helper tools Chancery never calls
+  (`softhsm2-keyconv`, `softhsm2-dump-file`, `softhsm2-dump-db`) and the `sqlite`
+  command-line package that Alpine's `softhsm` pulls in are left out. Everything
+  else in the image is the same.
+- Chancery **asks the token** what it can do (its mechanism list) instead of
+  assuming it. On a released SoftHSM the same code behaves exactly like
+  `master`: the HSM option is disabled for ML-DSA, the warning is shown, the
+  API answers 400. So the Chancery side of this branch is safe on either module.
+
+**What it still cannot do**
+
+- **Move an existing ML-DSA key into the token.** `flask keys migrate-to-hsm`
+  skips ML-DSA CAs here too, with the reason: the token needs the expanded
+  private key, and the cryptography library keeps only the 32-byte seed. Where
+  the key lives is decided when the CA is created.
+- Hold an ML-KEM key (it cannot sign, so it is never a CA key) or offer SLH-DSA
+  (the cryptography library has none).
+
+**What to know before relying on it**
+
+- **The key is held by unreleased code.** The SoftHSM build is a snapshot of
+  upstream's development branch: not a release, not reviewed as one, and not
+  packaged by Alpine. No scanner sees it in the image, because there is no
+  package entry for it; advisories have to be followed at the upstream
+  repository. Nothing bumps the pinned commit automatically.
+- **A CA created this way works only with a module that has ML-DSA — there is
+  no way back to a release image for it.** Every Chancery release carries
+  SoftHSM 2.7.0. Measured by switching one deployment from 3.9.2 to this
+  branch, back to 3.9.2 and forward again:
+  - Under 3.9.2 such a CA cannot sign. Issuing and CRL generation are refused
+    with the reason (HTTP 400, *ML-DSA-65 keys cannot be held in the HSM
+    token…*). What it issued before stays valid: the certificates verify, and
+    its certificate and last CRL are still served.
+  - OCSP under 3.9.2: with the delegated responder
+    (`OCSP_DELEGATED_RESPONDER=true`) the answers continue, signed by the
+    responder certificate issued earlier, until that certificate is due for
+    renewal. With the direct responder every OCSP request for such a CA is
+    answered with **HTTP 500**.
+  - From the moment its CRL is due for renewal (two days before it expires, by
+    default) the scheduler of 3.9.2 logs the failure and writes a
+    `crl_refresh_failed` audit entry for each such CA **at every tick, once a
+    minute**; then the CRL expires.
+  - Classical keys in the same token, and every other CA, work under either
+    image and in both directions — including a classical key that 3.9.2
+    created in the token after the ML-DSA keys were there.
+  - SoftHSM 2.7.0 cannot list a token that holds ML-DSA objects: a search
+    without a filter stops with `CKR_ATTRIBUTE_VALUE_INVALID`. Chancery always
+    searches by label and is not affected; a tool that lists every object is.
+  - Back on this branch's image everything signs again.
+- **The token directory is the only copy of the key**, as for every HSM-held
+  key: back up `data/softhsm/` together with the database.
+- ML-DSA signatures are randomised, in the token as in the software backend, so
+  two signatures of the same data differ. The tests therefore compare what is
+  signed (byte for byte with the software backend) and verify the signature.
+
+**Build and run**
+
+```bash
+git switch experimental/softhsm-ml-dsa
+docker compose build      # compiles SoftHSM: about five minutes the first time
+docker compose up -d
+```
+
+Then *Create CA* → Key Type `ML-DSA-65` → Key Protection **HSM**. The footer
+shows the version with the suffix `+softhsm-ml-dsa`.
+
+Tests: `tests/test_softhsm_ml_dsa.py`. The part that needs an ML-DSA key in a
+token skips on a released SoftHSM and runs against this branch's build — in CI
+that is the job `softhsm-ml-dsa`.
+
+**When SoftHSM releases a version with ML-DSA** (upstream's milestone is 2.8.0)
+
+This is the comparison the branch is kept for:
+
+1. Run `tests/test_softhsm_ml_dsa.py` against the release
+   (`CHANCERY_REQUIRE_ML_DSA_TOKEN=1` turns a missing mechanism into a failure).
+   It passing means the mechanism, the key attributes and the signature form
+   are what this branch was written against.
+2. Open a token written by this branch's build with the release: do the ML-DSA
+   CAs created here still sign? If not, those CAs need new keys.
+3. Does the release import a private key from its seed? Then migration can be
+   offered and the import refusal goes.
+4. Once Alpine packages the release, the build stage in the `Dockerfile` goes
+   and the image returns to `apk add softhsm`.
+5. The capability check, the backend code and the tests can then go to `master`
+   as they are — they only act when the module has the mechanism.
 
 ## Deprecated key algorithms: P-256 and Ed25519
 
@@ -396,8 +508,9 @@ research is assessed — the dates Chancery shows are the ones published on
 30 December 2026.
 
 For a new CA that must outlive 2027 the choices are RSA, P-384, P-521 or Ed448
-(which the HSM can hold, and which are deprecated from 2029) or ML-DSA (which
-the HSM cannot hold — see below).
+(which the HSM can hold, and which are deprecated from 2029) or ML-DSA (which a
+released SoftHSM cannot hold; the build of this branch can — see
+[ML-DSA keys in the HSM](#ml-dsa-keys-in-the-hsm-experimental-branch)).
 
 ## Post-quantum keys: ML-DSA and ML-KEM
 
@@ -446,13 +559,16 @@ How they behave:
 
 Limits — all inherited from the libraries, none of them a policy choice:
 
-- **Software backend only for CA keys.** SoftHSM implements no ML-DSA
-  mechanism, so a post-quantum CA key is a Fernet-encrypted software key: the
-  *Create CA* form says so in a warning when an ML-DSA type is selected (3.10.0)
-  and disables the HSM option, the CA's page repeats it next to *Key Protection*,
-  the API answers 400 for `key_backend=softhsm`, and `flask keys migrate-to-hsm`
-  skips such CAs. An HSM-held RSA / EC / EdDSA CA can still **issue** for ML-DSA
-  and ML-KEM keys.
+- **Software backend only for CA keys — with a released SoftHSM.** No SoftHSM
+  release implements an ML-DSA mechanism, so there a post-quantum CA key is a
+  Fernet-encrypted software key: the *Create CA* form says so in a warning when
+  an ML-DSA type is selected (3.10.0) and disables the HSM option, the CA's page
+  repeats it next to *Key Protection*, the API answers 400 for
+  `key_backend=softhsm`, and `flask keys migrate-to-hsm` skips such CAs. *This
+  branch's image is the exception* — see
+  [ML-DSA keys in the HSM](#ml-dsa-keys-in-the-hsm-experimental-branch). An
+  HSM-held CA can **issue** for ML-DSA and ML-KEM keys whatever its own key
+  type.
 - **No PKCS#12.** The library cannot write these keys into a PKCS#12 bundle, so
   the certificate and the key are exported as PEM (the PKCS#12 controls are
   replaced by a note; the API refuses the export). For the same reason an
