@@ -180,6 +180,38 @@ def decrypt_private_key(encrypted_data: bytes, passphrase: str):
     return serialization.load_pem_private_key(key_pem, password=None)
 
 
+class CaKeyNotDecrypted(InvalidToken):
+    """A CA's stored private key did not open under the passphrase in use.
+
+    pyca's InvalidToken carries no text — `str()` of it is empty — so every
+    audit detail, warning and log line built from the exception said nothing
+    about the cause (until 3.11.0). The software key backend raises this one
+    instead: it names the CA and the command that lists such keys, and it is
+    still an InvalidToken for whoever catches that."""
+
+    def __init__(self, ca_id=None):
+        self.ca_id = ca_id
+        which = f"CA {ca_id}" if ca_id is not None else "this CA"
+        super().__init__(
+            f"the private key of {which} could not be decrypted with the running MASTER_PASSPHRASE "
+            "(`flask keys check-passphrase --all` lists every stored key it does not open)")
+
+
+def failure_reason(exc) -> str:
+    """Why something failed, as one line that is never empty — for an audit
+    detail, a log line or a message shown to an administrator.
+
+    An exception that explains itself (CaKeyNotDecrypted) is quoted as it is.
+    Anything else gets its class in front: many exceptions carry no text at
+    all (pyca's InvalidToken, python-pkcs11's NoSuchKey) and some only a
+    fragment (KeyError), so `str(exc)` alone left reports empty."""
+    if isinstance(exc, CaKeyNotDecrypted):
+        text = str(exc)
+    else:
+        text = f"{type(exc).__name__}: {exc}"
+    return " ".join(text.split()).rstrip(": ")
+
+
 def decrypt_payload(encrypted_data: bytes, passphrase: str) -> bytes:
     """Raw Fernet payload (key PEM or secret bytes) under `passphrase`. Raises
     cryptography.fernet.InvalidToken on a wrong passphrase or corrupt data."""

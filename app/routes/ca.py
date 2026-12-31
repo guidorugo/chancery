@@ -9,7 +9,8 @@ from ..decorators import admin_required
 from ..extensions import db
 from ..models.ca import CertificateAuthority
 from ..responses import api_error, wants_json
-from ..services import ca_service, crl_service, audit_service, dual_control_service, profile_service, listing
+from ..services import (ca_service, crl_service, crypto_utils, audit_service, dual_control_service,
+                        profile_service, listing)
 from ..services.filenames import content_disposition
 from ..services.keybackend import hsm_available
 from ..services import name_constraints, certificate_policies, ocsp_service
@@ -636,9 +637,14 @@ def _crl_refresh_warning(refresh):
         refresh()
         return None
     except Exception as exc:
-        logger.exception("CRL refresh after revocation failed")
+        # The reason is never empty (3.11.1; `{exc}` alone left "failed: ." for a
+        # key that did not decrypt), and that known state is logged as a line —
+        # the traceback is for what nobody planned for.
+        reason = crypto_utils.failure_reason(exc)
+        logger.error("CRL refresh after revocation failed: %s", reason,
+                     exc_info=None if isinstance(exc, crypto_utils.CaKeyNotDecrypted) else exc)
         db.session.rollback()
-        return (f"Revoked, but the CRL refresh failed: {exc}. "
+        return (f"Revoked, but the CRL refresh failed: {reason}. "
                 "Regenerate the CRL from the CA page.")
 
 
@@ -680,6 +686,16 @@ def generate_crl(ca_id):
         if wants_json():
             return api_error(str(e), 400)
         flash(str(e), "danger")
+    except crypto_utils.CaKeyNotDecrypted as e:
+        # A known state of the deployment, not an accident: say why instead of
+        # "An unexpected error" (until 3.11.0), and log a line, not a traceback.
+        # Still a 500 — the request is fine, the server cannot do it.
+        db.session.rollback()
+        logger.error("CRL for CA %s not generated: %s", ca_id, e)
+        message = f"The CRL was not generated: {e}."
+        if wants_json():
+            return api_error(message, 500)
+        flash(message, "danger")
     except Exception:
         logger.exception("Error generating CRL")
         if wants_json():
