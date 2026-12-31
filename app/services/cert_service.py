@@ -1,4 +1,5 @@
 import json
+import ssl
 from datetime import datetime, timedelta, timezone
 
 from cryptography import x509
@@ -489,8 +490,11 @@ def export_certificate_pem(certificate):
 
 
 def export_certificate_der(certificate):
-    cert = x509.load_pem_x509_certificate(certificate.certificate_pem.encode())
-    return cert.public_bytes(serialization.Encoding.DER)
+    """The stored certificate as DER: the PEM armour is removed, the certificate
+    is not parsed. A certificate is served as it was issued even when the
+    library has since stopped reading an encoding in it (cryptography 51
+    rejects name encodings 50 accepted; re-parsing made this download a 500)."""
+    return ssl.PEM_cert_to_DER_cert(certificate.certificate_pem.strip())
 
 
 def export_chain_pem(certificate, via=None):

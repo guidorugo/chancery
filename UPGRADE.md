@@ -70,6 +70,43 @@ Nothing since 2.11.0 has needed a one-time command: newer schema columns are
 populated by their migrations, and the audit hash chain (3.3.0) seals existing
 rows automatically on the first scheduler tick.
 
+### Moving to 3.9.0 or later: check imported CA certificates first
+
+3.9.0 moves to cryptography 51, which rejects three encodings that earlier
+versions of the library read: an X.509 name attribute stored as `IA5String`
+with non-ASCII characters (`emailAddress`, `domainComponent`), a
+`NumericString` holding anything but digits and spaces, and a `subjectAltName`
+or `issuerAltName` extension with an empty name list. Nothing Chancery creates
+is encoded that way, so most deployments have nothing to do. A CA **imported
+with its key** from another tool can be, and such a CA can no longer issue,
+publish its CRL or answer OCSP after the upgrade (the refusal quotes the
+parser: `error parsing asn1 value: ParseError …`). Check before you upgrade,
+with the new image and your data mounted read-only:
+
+```bash
+docker pull ghcr.io/guidorugo/chancery:3.9.0   # building locally: `docker compose build`, then use the name `docker compose config --images` prints
+docker run --rm -i -u 1000 --entrypoint python -v "$PWD/data:/data:ro" ghcr.io/guidorugo/chancery:3.9.0 - <<'PY'
+import sqlite3
+from cryptography import x509
+db = sqlite3.connect("file:/data/cert-manager.db?mode=ro", uri=True)
+rows = db.execute("SELECT id, name, certificate_pem FROM certificate_authorities WHERE is_revoked IS NOT 1").fetchall()
+for ca_id, name, pem in rows:
+    try:
+        cert = x509.load_pem_x509_certificate(pem.encode())
+        cert.subject, cert.issuer, list(cert.extensions)
+    except Exception as exc:
+        print(f"CA {ca_id} ({name}): {exc}")
+print(f"{len(rows)} CA certificates checked")
+PY
+```
+
+Only the count line means there is nothing to do. A CA it lists has to be
+replaced by one with a valid certificate first — or stay on 3.8.4 until it is.
+Everything else that is already stored keeps working: certificates such a CA
+issued stay downloadable and revocable, and a pending request with such a name
+is refused with the parser's message when someone tries to sign it (ask for a
+new one).
+
 ## Fresh installs and bare `docker run`
 
 - A **fresh clone** must run `./scripts/init-secrets.sh` before the first

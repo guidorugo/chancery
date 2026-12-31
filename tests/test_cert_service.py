@@ -1,7 +1,9 @@
 import base64
 import json
 
+import pytest
 from cryptography import x509
+from cryptography.hazmat.primitives import serialization
 from cryptography.x509.oid import ExtendedKeyUsageOID
 
 from app.services import ca_service, cert_service, csr_service, crl_service
@@ -83,11 +85,50 @@ def test_export_formats(app, db):
 
         der = cert_service.export_certificate_der(cert)
         assert isinstance(der, bytes)
-        assert len(der) > 0
+        assert der == x509.load_pem_x509_certificate(pem.encode()).public_bytes(serialization.Encoding.DER)
 
         p12 = cert_service.export_pkcs12(cert, "test-passphrase", "export-pw")
         assert isinstance(p12, bytes)
         assert len(p12) > 0
+
+
+def test_der_export_does_not_parse_the_stored_certificate(app, db, admin_user):
+    """A certificate issued under an older cryptography can hold an encoding the
+    current one rejects (51 refuses a non-ASCII IA5String in a name, which 50
+    read and wrote). It is still served: DER is the PEM without its armour."""
+    from asn1crypto import core, pem as asn1_pem, x509 as asn1_x509
+
+    with app.app_context():
+        ca = _create_test_ca()
+        cert = cert_service.create_certificate(
+            ca=ca, subject_attrs={"CN": "legacy-encoding.example.com"}, san_list=[],
+            validity_days=30, passphrase="test-passphrase", issued_by=admin_user.id)
+
+        # the same certificate with an emailAddress RDN whose IA5String holds UTF-8
+        # (the signature no longer matches, which a download does not look at)
+        parsed = asn1_x509.Certificate.load(asn1_pem.unarmor(cert.certificate_pem.encode())[2])
+        good = asn1_x509.NameTypeAndValue({"type": "email_address", "value": asn1_x509.EmailAddress("xx@example.com")})
+        odd = good.dump().replace(b"xx@example.com", "\u00e9@example.com".encode())
+        rdns = [rdn.dump() for rdn in parsed["tbs_certificate"]["subject"].chosen]
+        rdns.append(core.SetOf(spec=core.Any, value=[core.Any.load(odd)]).dump())
+        subject = asn1_x509.Name.load(core.SequenceOf(spec=core.Any, value=[core.Any.load(r) for r in rdns]).dump())
+        tbs = parsed["tbs_certificate"].copy()
+        tbs["subject"] = subject
+        legacy = asn1_x509.Certificate({"tbs_certificate": tbs, "signature_algorithm": parsed["signature_algorithm"],
+                                        "signature_value": parsed["signature_value"]}).dump()
+        cert.certificate_pem = asn1_pem.armor("CERTIFICATE", legacy).decode()
+        db.session.commit()
+        with pytest.raises(ValueError):   # the case under test: the library cannot read it
+            x509.load_pem_x509_certificate(cert.certificate_pem.encode())
+
+        assert cert_service.export_certificate_der(cert) == legacy
+        with app.test_client() as c:
+            c.post("/auth/login", data={"username": "testadmin", "password": "adminpass"})
+            for fmt, expected in (("der", legacy), ("pem", cert.certificate_pem.encode())):
+                resp = c.get(f"/certificates/{cert.id}/download?format={fmt}")
+                assert resp.status_code == 200, fmt
+                assert resp.data == expected
+            assert c.get(f"/certificates/{cert.id}").status_code == 200
 
 
 def test_revoke_and_crl(app, db):
