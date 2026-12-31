@@ -172,6 +172,9 @@ def rotate_passphrase(new_file, dry_run, yes):
     the recreate the app cannot decrypt anything (issuance/OCSP fail), so do
     the three steps back to back. `flask keys check-passphrase` afterwards
     confirms the swap.
+
+    Takes about a second per stored key. The app stays usable meanwhile: the
+    database is locked only for the final write.
     """
     from .services import passphrase_service
     current = current_app.config["MASTER_PASSPHRASE"]
@@ -193,8 +196,9 @@ def rotate_passphrase(new_file, dry_run, yes):
     if not dry_run and not yes:
         click.confirm("Proceed?", abort=True)
 
+    info = {}
     try:
-        stats = passphrase_service.rotate(current, new)
+        stats = passphrase_service.rotate(current, new, dry_run=dry_run, info=info)
     except passphrase_service.PassphraseError as exc:
         raise click.ClickException(str(exc))
 
@@ -202,9 +206,15 @@ def rotate_passphrase(new_file, dry_run, yes):
         db.session.rollback()
         click.echo("--dry-run: every blob re-wrapped and verified in memory; nothing written.")
         return
-    _cli_audit("rotate_passphrase", "config", details={"rewrapped": stats})
+    details = {"rewrapped": stats}
+    if info.get("late"):
+        details["changed_meanwhile"] = info["late"]
+    _cli_audit("rotate_passphrase", "config", details=details)
     db.session.commit()
     click.echo("Rotated: " + ", ".join(f"{k}={v}" for k, v in stats.items()))
+    if info.get("late"):
+        click.echo(f"Note: {info['late']} of them were stored or replaced by the running app while this "
+                   "command was computing; they are re-wrapped as well.")
     click.echo("")
     click.echo("NEXT, without delay — the running app still holds the OLD passphrase:")
     click.echo("  1. replace the secret file with the new value, e.g.")

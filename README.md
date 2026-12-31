@@ -325,6 +325,8 @@ docker compose up -d --force-recreate
 docker compose exec -u app app flask keys check-passphrase
 ```
 
+Step 2 takes about a second for each stored key. The application stays usable meanwhile: the database is locked only for the final write, which takes milliseconds, and a key or secret the application stores or replaces while the command is still computing is re-wrapped as well (the command says how many, and the `rotate_passphrase` audit entry records it as `changed_meanwhile`). Up to 3.9.1 the write lock was held for most of the run, a dry run included: the scheduler logged `database is locked` and a request that had to write could fail. What no command can cover is a key the application stores *after* step 2 has finished and before step 3 — it would still be wrapped under the old passphrase — which is the second reason to do step 3 at once.
+
 `check-passphrase` also tells you, after a restore from backup, whether the running secret matches the database. HSM-backed CA keys live in the token and are not affected by the passphrase.
 
 ## Hardware-Backed Keys (SoftHSM / PKCS#11)
@@ -697,7 +699,7 @@ pip install pytest
 python -m pytest tests/ -v
 ```
 
-The SoftHSM differential tests need `softhsm2` on the host (`apt install softhsm2`) and skip cleanly without it; CI installs it. The Docker image runs Python 3.14, so for full parity run the suite inside the pinned `python:3.14-alpine` base image rather than a host interpreter.
+The SoftHSM differential tests need `softhsm2` on the host (`apt install softhsm2`) and skip cleanly without it; CI installs it. The Docker image runs Python 3.14, so for full parity run the suite inside the pinned `python:3.14-alpine3.25` base image (the digest in the `Dockerfile`) rather than a host interpreter.
 
 ## CLI Commands
 
@@ -713,7 +715,7 @@ Operational commands run through the Flask CLI inside the container. Run them **
 | `flask ocsp rotate-responders [--ca-id N] [--force]` | Issue/renew delegated OCSP responder certificates (the scheduler does this hourly when `OCSP_DELEGATED_RESPONDER` is on) |
 | `flask profiles list` / `export` / `import <file> [--replace]` | List certificate profiles, dump them as JSON, or import (upsert by key) |
 | `flask keys check-passphrase` | Verify the running `MASTER_PASSPHRASE` opens every kind of stored ciphertext |
-| `flask keys rotate-passphrase --new-file <path\|-> [--dry-run] [--yes]` | Re-wrap every stored key and secret under a new passphrase in one transaction (see *Rotating the master passphrase*) |
+| `flask keys rotate-passphrase --new-file <path\|-> [--dry-run] [--yes]` | Re-wrap every stored key and secret under a new passphrase; computed without a database lock, written in one short transaction (see *Rotating the master passphrase*) |
 | `flask keys migrate-to-hsm [--ca-id N] [--dry-run] [--yes]` | Move software-backed CA keys into the SoftHSM token (one-way). `--yes` skips the prompt only together with `--ca-id`; if the token fails the post-import signing check, the token object is removed and the software key is left untouched. A CA with a post-quantum (ML-DSA) key cannot go into the token: a bulk run skips it and says so, `--ca-id` on one is an error |
 | `flask users unlock <username>` | Clear a login lockout / failed-attempt counter from the shell — for when the locked account is the only admin and nobody can unlock it from the Users page |
 | `flask users reset-2fa <username>` | Clear a user's TOTP second factor (lost authenticator) and log out their sessions; they can enrol again. Break-glass for a locked-out sole admin (audited `totp_reset`) |

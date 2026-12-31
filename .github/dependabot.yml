@@ -15,19 +15,27 @@ updates:
       interval: weekly
     commit-message:
       prefix: docker
-    # Stay on the pinned Python minor (the `3.14-alpine` tag): a new minor is a
-    # deliberate change — the CI python-version, docs and local venv must follow —
-    # not a weekly bump. While a newer tag exists Dependabot proposes the tag bump
-    # and never the digest refresh of the current tag (3.15-alpine, #214); with the
-    # minor/major bumps ignored it falls back to refreshing the 3.14-alpine digest,
-    # which is what keeps the musl/zlib/CPython fixes flowing (3.8.3).
+    # The Dockerfile pins `python:3.14-alpine3.25@sha256:…`: one Python minor and
+    # one Alpine release. What is wanted from Dependabot is the digest refresh of
+    # that tag, which is what keeps the musl/zlib/OpenSSL/CPython fixes flowing.
+    #
+    # Stay on the pinned Python minor: a new minor is a deliberate change — the CI
+    # python-version, docs and local venv must follow — not a weekly bump. While a
+    # newer tag exists Dependabot proposes the tag bump and never the digest
+    # refresh of the current tag (3.15-alpine, #214), hence the ignore rule below.
+    #
+    # The Alpine release is part of the tag since 3.9.2. The floating `3.14-alpine`
+    # tag moved from Alpine 3.24 to 3.25 inside a digest refresh (3.9.1); moving to
+    # the next Alpine release is now an edit of the tag in the Dockerfile.
     #
     # Never close one of these pull requests by hand. For a digest pin the
     # "version" Dependabot remembers is the tag, so a manually closed pull
     # request makes it skip every later digest of that tag ("Pull request #N
     # already exists for python with latest version 3.14-alpine") — which is how
-    # the refreshes stopped between October and December 2026 (#192). Merge the
-    # pull request, or move the pin on master and let Dependabot close it itself.
+    # the refreshes stopped between October and December 2026 (#192, closed by
+    # hand; reopening it and `@dependabot recreate` / `rebase` changed nothing).
+    # Merge the pull request, or move the pin on master and let Dependabot close
+    # it itself.
     ignore:
       - dependency-name: python
         update-types:
