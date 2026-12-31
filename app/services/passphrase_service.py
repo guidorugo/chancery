@@ -43,7 +43,7 @@ import importlib
 import logging
 
 from cryptography.fernet import InvalidToken
-from sqlalchemy import func, update
+from sqlalchemy import update
 
 from ..extensions import db
 from . import crypto_utils
@@ -111,35 +111,37 @@ def check(passphrase):
     return report
 
 
-def count_ciphertexts():
-    """How many ciphertexts the registered columns hold: what `check_all` opens."""
-    total = 0
-    for model, column_attr, _column, _kind in registered():
-        total += (db.session.query(func.count(model.id))
-                  .filter(column_attr.isnot(None), column_attr != b"").scalar())
-    return total
-
-
-def check_all(passphrase, progress=None):
+def check_all(passphrase, progress=None, announce=None):
     """Try to decrypt EVERY stored ciphertext with `passphrase` (3.11.0).
 
     `check()` opens one ciphertext per registered column. That tells a wrong
     secret file from the right one; it cannot find a single key or secret that
     is wrapped under another passphrase unless that happens to be the row it
     picks. This opens them all: one PBKDF2 run each, about a quarter of a
-    second. It reads plain values and writes nothing, so it takes no database
-    lock however long it runs.
+    second.
+
+    The rows are read first, all of them, as plain values; the slow part
+    follows and touches the database no more. So nothing is written and no
+    lock is taken however long it runs, and what is counted, what is opened
+    and what is reported is one set of rows: the ciphertexts stored when the
+    check began. A key the running application stores meanwhile belongs to the
+    next run.
 
     Returns `check()`'s list with one more key per column: `failed`, the ids
     of the rows `passphrase` does not open, oldest first. `ok` is None for a
     column without any ciphertext, False when `failed` is not empty.
-    `progress`, when given, is called with each column's entry as it is done.
+    `announce`, when given, is called once with the number of ciphertexts
+    before the first one is opened; `progress` with each column's entry as it
+    is done.
     """
+    stored = [(model.__tablename__, column, kind, _ciphertexts(model, column_attr))
+              for model, column_attr, column, kind in registered()]
+    if announce is not None:
+        announce(sum(len(rows) for _table, _column, _kind, rows in stored))
     report = []
-    for model, column_attr, column, kind in registered():
-        rows = _ciphertexts(model, column_attr)
+    for table, column, kind, rows in stored:
         failed = [row_id for row_id, blob in rows if not crypto_utils.can_decrypt(blob, passphrase)]
-        entry = {"table": model.__tablename__, "column": column, "kind": kind,
+        entry = {"table": table, "column": column, "kind": kind,
                  "rows": len(rows), "ok": (not failed) if rows else None, "failed": failed}
         report.append(entry)
         if progress is not None:

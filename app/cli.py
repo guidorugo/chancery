@@ -200,11 +200,12 @@ def _check_every_ciphertext(passphrase_service, passphrase):
             more = len(ids) - CHECK_ALL_LISTED_IDS
             click.echo(f"    not opened: id {listed}" + (f" and {more} more" if more > 0 else ""))
 
-    expected = passphrase_service.count_ciphertexts()
-    if expected:
-        # the lines below appear one kind at a time; a kind with thousands of rows takes minutes
-        click.echo(f"Opening {expected} stored ciphertext(s), about a quarter of a second each ...")
-    report = passphrase_service.check_all(passphrase, progress=show)
+    def announce(count):
+        if count:
+            # the lines below appear one kind at a time; a kind with thousands of rows takes minutes
+            click.echo(f"Opening {count} stored ciphertext(s), about a quarter of a second each ...")
+
+    report = passphrase_service.check_all(passphrase, progress=show, announce=announce)
     total = sum(entry["rows"] for entry in report)
     failed = sum(len(entry["failed"]) for entry in report)
     if not total:

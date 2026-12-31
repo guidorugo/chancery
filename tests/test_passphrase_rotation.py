@@ -1,6 +1,7 @@
 """F18: master-passphrase rotation — the encrypted-column registry, the
 rotate/check services, and the `flask keys rotate-passphrase` /
 `check-passphrase` commands."""
+import re
 import sqlite3
 
 import pytest
@@ -602,6 +603,21 @@ def _by_name(report):
     return {f"{e['table']}.{e['column']}": e for e in report}
 
 
+def _meanwhile(monkeypatch, ca):
+    """The running application stores an escrowed key while the check opens its
+    first ciphertext (a kind the check has not reached yet)."""
+    real, state = crypto_utils.can_decrypt, {"stored": False}
+
+    def storing(blob, passphrase):
+        if not state["stored"]:
+            state["stored"] = True
+            cert_service.create_certificate(ca, {"CN": "meanwhile.example"}, [], 30, OLD)
+            _db.session.commit()
+        return real(blob, passphrase)
+
+    monkeypatch.setattr(crypto_utils, "can_decrypt", storing)
+
+
 class TestCheckAllService:
     def test_every_ciphertext_is_opened(self, app, db):
         with app.app_context():
@@ -616,7 +632,6 @@ class TestCheckAllService:
             assert [e["rows"] for e in report] == [1] * len(passphrase_service.ENCRYPTED_COLUMNS)
             assert all(e["ok"] is True and e["failed"] == [] for e in report)
             assert seen == report                      # reported column by column, in order
-            assert passphrase_service.count_ciphertexts() == sum(e["rows"] for e in report)
 
     def test_a_single_key_under_another_passphrase_is_found(self, app, db):
         """The quick check opens the oldest ciphertext of each kind and sees
@@ -650,13 +665,31 @@ class TestCheckAllService:
         with app.app_context():
             report = passphrase_service.check_all(OLD)
             assert all(e["ok"] is None and e["rows"] == 0 and e["failed"] == [] for e in report)
-            assert passphrase_service.count_ciphertexts() == 0
+            announced = []
+            passphrase_service.check_all(OLD, announce=announced.append)
+            assert announced == [0]
             from tests.test_ca_import import _self_signed_ca
             from cryptography.hazmat.primitives import serialization
             _key, cert = _self_signed_ca("Offline Root")
             ca_service.import_ca("Offline Root", cert.public_bytes(serialization.Encoding.PEM).decode(), None, OLD)
             # a certificate-only CA holds the empty sentinel, not a ciphertext
             assert _by_name(passphrase_service.check_all(OLD))[CA_KEYS]["rows"] == 0
+
+    def test_the_rows_are_read_once_before_the_slow_part(self, app, db, monkeypatch):
+        """What is announced, what is opened and what the report counts are one
+        set of rows: the ones stored when the check began. A key the running
+        application stores while the check computes is not half counted."""
+        with app.app_context():
+            root, *_ = _seed_everything()
+            _meanwhile(monkeypatch, root)
+            announced, seen = [], []
+            report = passphrase_service.check_all(OLD, progress=seen.append, announce=announced.append)
+            assert announced == [len(passphrase_service.ENCRYPTED_COLUMNS)]
+            assert sum(e["rows"] for e in report) == announced[0]
+            assert _by_name(report)["certificates.private_key_enc"]["rows"] == 1
+            # ... and the key stored meanwhile is there for the next run
+            assert Certificate.query.filter(Certificate.private_key_enc != b"").count() == 2
+            assert sum(e["rows"] for e in passphrase_service.check_all(OLD)) == announced[0] + 1
 
 
 class TestCheckAllCli:
@@ -670,6 +703,18 @@ class TestCheckAllCli:
             assert r.output.rstrip().endswith(f"OK: the running passphrase decrypts all {total} stored ciphertexts.")
             assert "FAIL" not in r.output and "not opened" not in r.output
             assert r.output.count(" ok ") == total
+
+    def test_the_count_announced_is_the_count_in_the_verdict(self, app, db, monkeypatch):
+        """Seen on a deployment whose scheduler stored a key during the run: the
+        first line said 425 ciphertexts and the last one 426."""
+        with app.app_context():
+            root, *_ = _seed_everything()
+            _meanwhile(monkeypatch, root)
+            r = app.test_cli_runner().invoke(args=["keys", "check-passphrase", "--all"])
+            assert r.exit_code == 0, r.output
+            announced = int(re.search(r"^Opening (\d+) stored ciphertext", r.output, re.M).group(1))
+            assert announced == len(passphrase_service.ENCRYPTED_COLUMNS)
+            assert r.output.rstrip().endswith(f"OK: the running passphrase decrypts all {announced} stored ciphertexts.")
 
     def test_a_key_left_behind_fails_the_full_check_only(self, app, db):
         with app.app_context():
