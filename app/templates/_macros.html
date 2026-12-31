@@ -100,7 +100,7 @@
 {% macro key_deprecation_note() -%}
 <div class="alert alert-warning py-2 px-3 mb-3 small" id="deprecated_note" role="note" hidden>
     <i class="bi bi-exclamation-triangle-fill me-1" aria-hidden="true"></i><span id="deprecated_note_text"></span>
-    <a class="alert-link text-nowrap" href="{{ key_algorithm_source_url }}" target="_blank" rel="noopener noreferrer">NIST timeline</a>
+    <a class="alert-link text-decoration-underline text-nowrap" href="{{ key_algorithm_source_url }}" target="_blank" rel="noopener noreferrer">NIST timeline</a>
 </div>
 {%- endmacro %}
 
@@ -129,7 +129,7 @@ document.addEventListener('DOMContentLoaded', function () {
 {%- if notice %}
 <div class="alert alert-warning py-2 px-3 small" id="deprecated_note" role="note">
     <i class="bi bi-exclamation-triangle-fill me-1" aria-hidden="true"></i>{{ lead }}{{ notice.text }}
-    <a class="alert-link text-nowrap" href="{{ notice.url }}" target="_blank" rel="noopener noreferrer">NIST timeline</a>
+    <a class="alert-link text-decoration-underline text-nowrap" href="{{ notice.url }}" target="_blank" rel="noopener noreferrer">NIST timeline</a>
 </div>
 {%- endif -%}
 {%- endmacro %}
