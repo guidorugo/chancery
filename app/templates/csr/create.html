@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_macros.html" import page_header %}
+{% from "_macros.html" import page_header, key_deprecation_note, key_deprecation_script %}
 {% block title %}Create CSR - Chancery{% endblock %}
 {% block topbar %}Create CSR{% endblock %}
 {% block content %}
@@ -92,6 +92,10 @@
                                 </select>
                             </div>
                         </div>
+                        {# Full width, under both selects: the notice is a sentence, not a field hint. #}
+                        <div class="col-12">
+                            {{ key_deprecation_note() }}
+                        </div>
                     </div>
                     <div class="mb-3">
                         <label for="san" class="form-label">Subject Alternative Names
@@ -147,6 +151,7 @@
 {% endblock %}
 
 {% block scripts %}
+{{ key_deprecation_script(csp_nonce) }}
 <script nonce="{{ csp_nonce }}">
 function updateKeySizes() {
     const keyType = document.getElementById('key_type').value;
@@ -174,6 +179,7 @@ function updateKeySizes() {
     if (edNote) edNote.hidden = !(keyType === 'ED25519' || keyType === 'ED448');
     var pqNote = document.getElementById('pq_note');
     if (pqNote) pqNote.hidden = keyType.indexOf('ML-DSA-') !== 0;
+    updateKeyAlgorithmNote();
 }
 
 // TMPL-1: binding moved off the inline onchange handler.

@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_macros.html" import page_header %}
+{% from "_macros.html" import page_header, key_algorithm_alert %}
 {% block title %}Renew {{ cert.common_name }} - Chancery{% endblock %}
 {% block topbar %}Renew {{ cert.common_name }}{% endblock %}
 {% block content %}
@@ -22,6 +22,7 @@
         <div class="alert alert-warning">This certificate is revoked ({{ cert.revocation_reason }}); it can only be renewed with a new key.</div>
         {% endif %}
 
+        {{ key_algorithm_alert(cert.key_type, cert.key_size, "A renewal keeps the key type, with or without a new key. ") }}
         <form method="POST">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <div class="mb-3">

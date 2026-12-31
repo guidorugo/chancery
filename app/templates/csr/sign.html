@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_macros.html" import page_header %}
+{% from "_macros.html" import page_header, key_algorithm_alert %}
 {% block title %}Sign CSR - Chancery{% endblock %}
 {% block topbar %}Sign CSR{% endblock %}
 {% block content %}
@@ -8,6 +8,7 @@
 
 <div class="card">
     <div class="card-body">
+        {{ key_algorithm_alert(csr_key_type, csr_key_size, "The key in this request: ") }}
         <form method="POST">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <div class="mb-3">

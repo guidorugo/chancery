@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_macros.html" import expiry_badge, status_badge, renewal_badge, page_header, kv, pem_block %}
+{% from "_macros.html" import expiry_badge, status_badge, renewal_badge, page_header, kv, pem_block, key_algorithm_badge %}
 {% block title %}{{ cert.common_name }} #{{ cert.id }} - Chancery{% endblock %}
 {% block topbar %}Certificate &middot; {{ cert.common_name }}{% endblock %}
 {% block content %}
@@ -50,7 +50,7 @@
                     {% call kv("Common Name") %}{{ cert.common_name }}{% endcall %}
                     {% call kv("Serial Number") %}<code style="word-break:break-all">{{ cert.serial_number }}</code>{% endcall %}
                     {% call kv("Issuing CA") %}<a href="{{ url_for('ca.detail', ca_id=cert.ca_id) }}">{{ cert.ca.name }}</a>{% endcall %}
-                    {% call kv("Key Type") %}{{ cert.key_display }}{% endcall %}
+                    {% call kv("Key Type") %}{{ cert.key_display }}{{ key_algorithm_badge(cert.key_type, cert.key_size) }}{% endcall %}
                     {% if cert.profile %}{% call kv("Profile") %}{{ cert.profile.name }}{% if cert.profile.is_custom %} <span class="text-body-secondary">(unrestricted)</span>{% endif %}{% endcall %}{% endif %}
                     {% set cps = cert.certificate_policies %}
                     {% if cps %}{% call kv("Certificate Policies") %}{% for p in cps %}<div><code>{{ p.oid }}</code>{% if p.cps_uri %} <a href="{{ p.cps_uri }}" rel="noopener" target="_blank">CPS</a>{% endif %}</div>{% endfor %}{% endcall %}{% endif %}

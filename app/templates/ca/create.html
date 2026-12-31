@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_macros.html" import page_header %}
+{% from "_macros.html" import page_header, key_deprecation_note, key_deprecation_script %}
 {% block title %}Create CA - Chancery{% endblock %}
 {% block topbar %}Create CA{% endblock %}
 {% block content %}
@@ -71,7 +71,7 @@
                                             </optgroup>
                                         </select>
                                         <div class="form-text" id="ed_note" hidden>Ed25519 / Ed448 sign with EdDSA (no key size to choose). Browsers and Windows Schannel do not accept them for TLS server certificates — use them for mTLS between modern stacks (Go, OpenSSL 3, rustls), SSH-style use and code signing.</div>
-                                        <div class="form-text" id="pq_note" hidden>ML-DSA (FIPS 204) is the post-quantum signature standard; 44 / 65 / 87 are its parameter sets (NIST security categories 2 / 3 / 5 — there is no key size to choose). Keys and signatures are several kilobytes, so certificates, CRLs and OCSP responses grow accordingly, and whoever verifies them needs an ML-DSA capable stack (OpenSSL 3.5 or newer, for example). Support in browsers and operating-system TLS is recent and uneven: test the clients you depend on. Everything this CA issues depends on that support. The key stays on the software backend (SoftHSM has no ML-DSA) and is exported as PEM, not PKCS#12.</div>
+                                        <div class="form-text" id="pq_note" hidden>ML-DSA (FIPS 204) is the post-quantum signature standard; 44 / 65 / 87 are its parameter sets (NIST security categories 2 / 3 / 5 — there is no key size to choose). Keys and signatures are several kilobytes, so certificates, CRLs and OCSP responses grow accordingly, and whoever verifies them needs an ML-DSA capable stack (OpenSSL 3.5 or newer, for example). Support in browsers and operating-system TLS is recent and uneven: test the clients you depend on. Everything this CA issues depends on that support. The key is exported as PEM, not PKCS#12.</div>
                                     </div>
                                 </div>
                                 <div class="col-md-6">
@@ -84,6 +84,11 @@
                                             <option value="4096">4096</option>
                                         </select>
                                     </div>
+                                </div>
+                                {# Full width, under both selects: the notices are sentences, not field hints. #}
+                                <div class="col-12">
+                                    {{ key_deprecation_note() }}
+                                    <div class="alert alert-warning py-2 px-3 mb-3 small" id="pq_hsm_note" role="note" hidden><i class="bi bi-exclamation-triangle-fill me-1" aria-hidden="true"></i>{{ key_hsm_pq_text }}</div>
                                 </div>
                             </div>
                             <div class="row">
@@ -139,6 +144,7 @@
                                             <option value="software" selected>Software (encrypted at rest, exportable)</option>
                                             <option value="softhsm">HSM &mdash; SoftHSM / PKCS#11 (non-exportable)</option>
                                         </select>
+                                        <div class="form-text" id="hsm_pq_hint" hidden>The HSM is not available for the selected key type: an ML-DSA key cannot be kept in the token.</div>
                                     </div>
                                 </div>
                             </div>
@@ -362,6 +368,7 @@
 {% endblock %}
 
 {% block scripts %}
+{{ key_deprecation_script(csp_nonce) }}
 <script nonce="{{ csp_nonce }}">
 function toggleParent() {
     const caType = document.getElementById('ca_type').value;
@@ -400,7 +407,13 @@ function updateKeySizes() {
         var hsm = backend.querySelector('option[value="softhsm"]');
         if (hsm) hsm.disabled = pq;
         if (pq && backend.value === 'softhsm') backend.value = 'software';
+        var hsmHint = document.getElementById('hsm_pq_hint');
+        if (hsmHint) hsmHint.hidden = !pq;
     }
+    // 3.10.0: say it where the key type is chosen, not only by greying the option out.
+    var pqHsmNote = document.getElementById('pq_hsm_note');
+    if (pqHsmNote) pqHsmNote.hidden = keyType.indexOf('ML-DSA-') !== 0;
+    updateKeyAlgorithmNote();
 }
 
 // File-to-textarea loaders

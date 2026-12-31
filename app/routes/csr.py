@@ -194,13 +194,14 @@ def _sign_context(csr_model):
     # F23: an ML-DSA request limits the Key Usage its certificate can carry;
     # the page shows that (the service enforces it either way).
     try:
-        csr_key_type = key_info(public_key_of(x509.load_pem_x509_csr(csr_model.csr_pem.encode())))[0]
+        csr_key_type, csr_key_size = key_info(public_key_of(x509.load_pem_x509_csr(csr_model.csr_pem.encode())))
     except Exception:
-        csr_key_type = None
+        csr_key_type = csr_key_size = None
     limit = pqc.allowed_key_usages(csr_key_type)
     return {
         "csr": csr_model, "cas": cas,
         "csr_key_type": csr_key_type,
+        "csr_key_size": csr_key_size,     # 3.10.0: the deprecation warning needs the curve
         "key_usage_limit": [f"ku_{f}" for f in limit] if limit else None,
         "ocsp_scheme": public_url.public_scheme(), "ocsp_server": public_url.public_host(),
         "profiles": profiles, "profiles_json": profile_service.form_payload(profiles),
