@@ -12,7 +12,9 @@ boot-time `create_app()` call, `flask …` CLI runs and the test suite never
 start it. `SCHEDULER_ENABLED=false` disables it entirely.
 
 Jobs must never raise out of the tick: each is wrapped and its failure is
-recorded on the lease row (and, for CRLs, in the audit log). A job may carry a
+recorded on the lease row. A CA that fails inside the CRL or the responder job
+is handled there: it is audited when the failure is new, retried at every pass
+and not reported again while the same failure lasts (3.11.1). A job may carry a
 minimum interval (F10: `expiry_events` runs daily); its last successful run is
 kept in `scheduler_jobs`, so the cadence survives restarts and lease hand-overs.
 A tick whose job errors differ from the previous tick's audits `scheduler_error`
@@ -35,12 +37,13 @@ from ..models.ca import CertificateAuthority
 from ..models.certificate import Certificate
 from ..models.scheduler_lease import SchedulerJob, SchedulerLease
 from ..serialization import iso
-from . import audit_service, crl_service, ocsp_service
+from . import audit_service, crl_service, crypto_utils, ocsp_service
 
 LEASE_NAME = "main"
 ENV_FLAG = "CHANCERY_RUN_SCHEDULER"
 ACTOR = "scheduler"
 DAILY = 24 * 3600
+REPORTED = "chancery_scheduler_reported"  # app.extensions key, see _report_failure
 
 logger = logging.getLogger(__name__)
 
@@ -166,35 +169,84 @@ def crl_is_stale(ca, now_aware, before_days):
     return next_update is None or next_update <= now_aware + timedelta(days=before_days)
 
 
+def _reported(job, cas):
+    """This process's memory of the failures it has reported for `job`:
+    {ca_id: (marker, reason)}, see _report_failure. A CA that is no longer
+    among `cas` — revoked meanwhile — has nothing left to report."""
+    reported = current_app.extensions.setdefault(REPORTED, {}).setdefault(job, {})
+    for gone in set(reported) - {ca.id for ca in cas}:
+        del reported[gone]
+    return reported
+
+
+def _report_failure(action, what, ca_id, marker, exc, reported):
+    """One CA failed in a job that goes through the CAs one by one.
+
+    A failure is audited (`action`, actor `scheduler`) and logged in full when
+    it is new: this process has not reported one for the CA since it last
+    worked, or its reason is different, or `marker` is — a value that only a
+    success changes (the CRL number, the responder certificate), so a CA that
+    was repaired and broke again in the same way is reported again, whoever
+    repaired it. While the same failure lasts the CA is still tried at every
+    pass — it recovers by itself once the cause is gone — but all that is
+    written is one log line. Until 3.11.0 every pass wrote the audit row and a
+    traceback again: a CA whose key could not be decrypted added one of each a
+    minute for as long as nobody looked, and the webhook carried every one.
+
+    The memory is this process's (`app.extensions`): after a restart, or when
+    the lease moves to the other worker, a CA that still fails is reported
+    once more. When the audit row cannot be written nothing is remembered, and
+    the next pass reports the failure again."""
+    reason = crypto_utils.failure_reason(exc)[:200]
+    if reported.get(ca_id) == (marker, reason):
+        logger.warning("%s still fails for CA %s: %s", what, ca_id, reason)
+        return
+    # The traceback, unless the exception says everything itself.
+    explained = isinstance(exc, crypto_utils.CaKeyNotDecrypted)
+    logger.error("%s failed for CA %s: %s", what, ca_id, reason, exc_info=None if explained else exc)
+    try:
+        audit_service.log_action(action, target_type="ca", target_id=ca_id,
+                                 details={"trigger": "scheduler", "error": reason}, actor=ACTOR)
+        db.session.commit()
+        reported[ca_id] = (marker, reason)
+    except Exception:
+        db.session.rollback()
+        reported.pop(ca_id, None)
+        logger.exception("Could not audit %s for CA %s", action, ca_id)
+
+
 def job_crl_refresh(now):
     """Regenerate every signing-capable CA's CRL that is missing or expires
-    within CRL_REFRESH_BEFORE_DAYS. Per-CA failures are audited and skipped."""
+    within CRL_REFRESH_BEFORE_DAYS. A CA that fails is skipped and reported —
+    once per failure, not once per tick (_report_failure)."""
     before_days = int(current_app.config.get("CRL_REFRESH_BEFORE_DAYS", 2))
     passphrase = current_app.config["MASTER_PASSPHRASE"]
     now_aware = now.replace(tzinfo=timezone.utc)
     refreshed, failed, fresh = [], [], 0
-    for ca in CertificateAuthority.signing_capable().all():
+    cas = CertificateAuthority.signing_capable().all()
+    reported = _reported("crl_refresh", cas)
+    for ca in cas:
+        # Read before the attempt, so that reporting a failure needs nothing
+        # from a row the rollback has just expired. The number is that of the
+        # CRL that is published now: it moves only when a CRL is stored, by
+        # whichever process.
+        ca_id, published = ca.id, ca.crl_number
         if not crl_is_stale(ca, now_aware, before_days):
             fresh += 1
+            reported.pop(ca_id, None)
             continue
         try:
             crl_service.generate_crl(ca, passphrase)
-            audit_service.log_action("crl_refreshed", target_type="ca", target_id=ca.id,
+            audit_service.log_action("crl_refreshed", target_type="ca", target_id=ca_id,
                                      details={"trigger": "scheduler", "crl_number": ca.crl_number},
                                      actor=ACTOR)
             db.session.commit()
-            refreshed.append(ca.id)
+            refreshed.append(ca_id)
+            reported.pop(ca_id, None)
         except Exception as exc:
             db.session.rollback()
-            logger.exception("Scheduled CRL refresh failed for CA %s", ca.id)
-            try:
-                audit_service.log_action("crl_refresh_failed", target_type="ca", target_id=ca.id,
-                                         details={"trigger": "scheduler", "error": str(exc)[:200]},
-                                         actor=ACTOR)
-                db.session.commit()
-            except Exception:
-                db.session.rollback()
-            failed.append(ca.id)
+            _report_failure("crl_refresh_failed", "Scheduled CRL refresh", ca_id, published, exc, reported)
+            failed.append(ca_id)
     return {"refreshed": refreshed, "failed": failed, "fresh": fresh}
 
 
@@ -263,35 +315,37 @@ def job_expiry_events(now):
 def job_ocsp_responders(now):
     """Hourly (F7): with OCSP_DELEGATED_RESPONDER on, issue a responder
     certificate for every signing-capable CA that has none, an expired one,
-    or one expiring within OCSP_RESPONDER_RENEW_BEFORE_DAYS. Per-CA failures
-    are audited and skipped."""
+    or one expiring within OCSP_RESPONDER_RENEW_BEFORE_DAYS. A CA that fails
+    is skipped and reported once per failure (_report_failure)."""
     if not ocsp_service.delegated_enabled():
         return {"disabled": True}
     passphrase = current_app.config["MASTER_PASSPHRASE"]
     rotated, failed, fresh, skipped = [], [], 0, []
-    for ca in CertificateAuthority.signing_capable().all():
+    cas = CertificateAuthority.signing_capable().all()
+    reported = _reported("ocsp_responders", cas)
+    for ca in cas:
+        # The responder certificate the CA has now (or none): only a rotation
+        # that worked replaces it.
+        ca_id, responder = ca.id, ca.ocsp_responder_cert_pem
         if ocsp_service.ca_expired(ca):
-            skipped.append(ca.id)  # an expired CA cannot issue anything — not a failure to report hourly
+            skipped.append(ca_id)  # an expired CA cannot issue anything — not a failure to report hourly
+            reported.pop(ca_id, None)
             continue
         try:
             if not ocsp_service.ensure_responder(ca, passphrase):
                 fresh += 1
+                reported.pop(ca_id, None)
                 continue
-            audit_service.log_action("ocsp_responder_rotated", target_type="ca", target_id=ca.id,
+            audit_service.log_action("ocsp_responder_rotated", target_type="ca", target_id=ca_id,
                                      details={"trigger": "scheduler", **ocsp_service.responder_status(ca)},
                                      actor=ACTOR)
             db.session.commit()
-            rotated.append(ca.id)
+            rotated.append(ca_id)
+            reported.pop(ca_id, None)
         except Exception as exc:
             db.session.rollback()
-            logger.exception("OCSP responder rotation failed for CA %s", ca.id)
-            try:
-                audit_service.log_action("ocsp_responder_failed", target_type="ca", target_id=ca.id,
-                                         details={"trigger": "scheduler", "error": str(exc)[:200]}, actor=ACTOR)
-                db.session.commit()
-            except Exception:
-                db.session.rollback()
-            failed.append(ca.id)
+            _report_failure("ocsp_responder_failed", "OCSP responder rotation", ca_id, responder, exc, reported)
+            failed.append(ca_id)
     return {"rotated": rotated, "failed": failed, "fresh": fresh, "skipped_expired": skipped}
 
 

@@ -73,8 +73,8 @@ def test_crl_refresh_cli_goes_on_after_a_ca_whose_key_does_not_decrypt(app, db):
     result = app.test_cli_runner().invoke(args=["crl", "refresh", "--all"])
     assert result.exit_code == 1
     assert f"Refreshed CRL for [{ids[0]}] CRLCliFirst" in result.output
-    assert (f"FAILED [{ids[1]}] CRLCliBroken: its private key could not be decrypted with the running "
-            "MASTER_PASSPHRASE (`flask keys check-passphrase --all` lists every stored key it does not open)"
+    assert (f"FAILED [{ids[1]}] CRLCliBroken: the private key of CA {ids[1]} could not be decrypted with the "
+            "running MASTER_PASSPHRASE (`flask keys check-passphrase --all` lists every stored key it does not open)"
             ) in result.output
     assert f"Refreshed CRL for [{ids[2]}] CRLCliLast" in result.output
     assert "Done. 2 CRL(s) refreshed." in result.output

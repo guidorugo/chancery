@@ -554,9 +554,8 @@ def crl_refresh(refresh_all):
     """
     from datetime import datetime, timezone
     from cryptography import x509
-    from cryptography.fernet import InvalidToken
     from .models.ca import CertificateAuthority
-    from .services import crl_service
+    from .services import crl_service, crypto_utils
 
     secret = current_app.config["MASTER_PASSPHRASE"]
     now = datetime.now(timezone.utc)
@@ -579,11 +578,10 @@ def crl_refresh(refresh_all):
                 # stale CRL (until 3.10.0 the command ended here, with a traceback).
                 db.session.rollback()
                 ca_id, name = ca.id, ca.name
-                if isinstance(exc, InvalidToken):
-                    reason = ("its private key could not be decrypted with the running MASTER_PASSPHRASE "
-                              "(`flask keys check-passphrase --all` lists every stored key it does not open)")
-                else:
-                    reason = f"{type(exc).__name__}: {exc}".rstrip(": ")
+                # A key that does not decrypt names itself and the command that
+                # lists such keys (crypto_utils.CaKeyNotDecrypted); the same line
+                # is what the scheduler audits for that CA.
+                reason = crypto_utils.failure_reason(exc)
                 failed += 1
                 _cli_audit("crl_refresh_failed", "ca", ca_id,
                            {"trigger": "cli", "all": refresh_all, "error": reason[:200]})
@@ -637,7 +635,7 @@ def ocsp_rotate_responders(ca_id, force):
     OCSP_RESPONDER_RENEW_BEFORE_DAYS of expiry get a new one.
     """
     from .models.ca import CertificateAuthority
-    from .services import ocsp_service
+    from .services import crypto_utils, ocsp_service
 
     secret = current_app.config["MASTER_PASSPHRASE"]
     query = CertificateAuthority.signing_capable()
@@ -664,7 +662,9 @@ def ocsp_rotate_responders(ca_id, force):
                 click.echo(f"CA {ca.id} ({ca.name}): responder still fresh")
         except Exception as exc:
             db.session.rollback()
-            click.echo(f"CA {ca.id} ({ca.name}): FAILED — {exc}", err=True)
+            # failure_reason: never empty — `{exc}` alone printed nothing after
+            # the dash for a key that did not decrypt (until 3.11.0).
+            click.echo(f"CA {ca.id} ({ca.name}): FAILED — {crypto_utils.failure_reason(exc)}", err=True)
     click.echo(f"Rotated {rotated} responder(s).")
 
 

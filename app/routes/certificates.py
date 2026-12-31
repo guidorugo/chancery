@@ -12,7 +12,7 @@ from ..extensions import db
 from ..models.ca import CertificateAuthority
 from ..models.certificate import Certificate
 from ..responses import api_error, wants_json
-from ..services import (cert_service, crl_service, audit_service, dual_control_service,
+from ..services import (cert_service, crl_service, crypto_utils, audit_service, dual_control_service,
                         public_url, profile_service, listing, pqc)
 from ..services.filenames import content_disposition
 
@@ -29,9 +29,14 @@ def _crl_refresh_warning(refresh):
         refresh()
         return None
     except Exception as exc:
-        logger.exception("CRL refresh after revocation failed")
+        # The reason is never empty (3.11.1; `{exc}` alone left "failed: ." for a
+        # key that did not decrypt), and that known state is logged as a line —
+        # the traceback is for what nobody planned for.
+        reason = crypto_utils.failure_reason(exc)
+        logger.error("CRL refresh after revocation failed: %s", reason,
+                     exc_info=None if isinstance(exc, crypto_utils.CaKeyNotDecrypted) else exc)
         db.session.rollback()
-        return (f"Revoked, but the CRL refresh failed: {exc}. "
+        return (f"Revoked, but the CRL refresh failed: {reason}. "
                 "Regenerate the CRL from the CA page.")
 
 
