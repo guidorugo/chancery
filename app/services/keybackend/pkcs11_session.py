@@ -3,7 +3,9 @@
 PKCS#11 initialises the underlying library once per process (C_Initialize) and
 its sessions are not reliably thread-safe. We therefore keep a single logged-in
 session per process and serialise every token operation through a lock. gunicorn
-runs several worker processes; each gets its own session, which is fine.
+runs several worker processes; each gets its own session — and its own picture
+of what the token holds, which can fall behind the other processes' (see
+`resync`).
 
 This module is only imported when `KEY_BACKEND=softhsm` (or a CA is HSM-backed),
 so `import pkcs11` never runs in the default software deployment.
@@ -70,6 +72,45 @@ def session_scope():
                 pass
             _session = None
             raise
+
+
+def resync():
+    """Make this process read the token again.
+
+    SoftHSM keeps, per process, a list of the token's objects and re-reads the
+    token only when a search finds its generation counter changed. Creating an
+    object stores the counter the process has just written as the one it has
+    seen. A process that creates an object after another process did, with no
+    search in between, therefore never loads the other's objects: looking one
+    up answers "no such key" until some other process changes the token again
+    or this one restarts. The gunicorn workers and `flask keys migrate-to-hsm`
+    are such processes — two HSM-backed CAs created one after the other by
+    different workers were enough.
+
+    `Pkcs11Backend` searches before it creates, which keeps the list complete,
+    and calls this when a key lookup still finds nothing: C_Finalize +
+    C_Initialize drop the list and the token is read from disk. Every session
+    handle dies with the library state, so the cached session is closed first
+    and the next `session_scope()` logs in again.
+    """
+    global _lib, _lib_path, _session
+    with _session_lock:
+        if _session is not None:
+            try:
+                _session.close()
+            except Exception:
+                pass
+            _session = None
+        with _lib_lock:
+            if _lib is None:
+                return
+            try:
+                _lib.reinitialize()
+            except Exception:
+                # The library did not come back: forget it, so the next call
+                # loads and initialises it afresh and reports what is wrong.
+                _lib = None
+                _lib_path = None
 
 
 def reset():

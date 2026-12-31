@@ -35,6 +35,7 @@ a post-quantum CA key is refused here at generation, import and migration
 (`supports_key_type`). Issuing *for* a post-quantum subject key is unaffected:
 the TBS bytes are reused as pyca wrote them, whatever key they describe.
 """
+import logging
 import threading
 from datetime import datetime, timezone
 
@@ -50,6 +51,8 @@ from .base import KeyBackend, OcspResponseSpec
 from . import pkcs11_session
 from .. import pqc
 from ..crypto_utils import hash_for_key, signature_hash_name
+
+logger = logging.getLogger(__name__)
 
 
 # NIST curve name (asn1crypto NamedCurve) and pyca curve class by key size.
@@ -135,15 +138,30 @@ class Pkcs11Backend(KeyBackend):
         the one the policy assigns to the key (F6), the same the software
         backend uses, so the output stays equivalent.
         """
+        from pkcs11.exceptions import NoSuchKey
+
+        key_type, _curve = self._ca_key_info(ca)
+        hash_name = self._hash_name(ca)
+        try:
+            return self._sign_in_token(tbs_bytes, ca.key_label, key_type, hash_name)
+        except NoSuchKey:
+            # Another process may have created the key after this one last read
+            # the token (pkcs11_session.resync explains how SoftHSM gets there):
+            # read the token again and look once more.
+            logger.warning("PKCS#11: no key labelled %s in this process's view of "
+                           "the token; reading the token again", ca.key_label)
+            pkcs11_session.resync()
+            return self._sign_in_token(tbs_bytes, ca.key_label, key_type, hash_name)
+
+    @staticmethod
+    def _sign_in_token(tbs_bytes, label, key_type, hash_name):
         import hashlib
         from pkcs11 import ObjectClass, Mechanism
         from pkcs11.util.ec import encode_ecdsa_signature
 
-        key_type, _curve = self._ca_key_info(ca)
-        hash_name = self._hash_name(ca)
         with pkcs11_session.session_scope() as session:
             priv = session.get_key(
-                object_class=ObjectClass.PRIVATE_KEY, label=ca.key_label
+                object_class=ObjectClass.PRIVATE_KEY, label=label
             )
             if key_type == "RSA":
                 # SHA{n}_RSA_PKCS hashes and signs; the result is the PKCS#1 v1.5
@@ -202,12 +220,26 @@ class Pkcs11Backend(KeyBackend):
         return asn1_ocsp.CertStatus(name="unknown", value=core.Null())
 
     # -- key lifecycle -------------------------------------------------------
+    @staticmethod
+    def _refuse_taken_label(session, label):
+        """Search the token for `label` before an object is created under it.
+
+        Labels are generated to be unique, so the refusal is a backstop (two
+        objects with one label would make every later lookup ambiguous). The
+        search itself is what must not be dropped: it is the only thing that
+        makes SoftHSM load what other processes have created, and it has to
+        happen before this process creates anything (pkcs11_session.resync)."""
+        from pkcs11 import Attribute
+        if list(session.get_objects({Attribute.LABEL: label})):
+            raise ValueError(f"The HSM token already holds an object labelled {label!r}.")
+
     def generate_ca_key(self, key_type, key_size, *, label, secret=None):
         from pkcs11 import KeyType, Attribute
         from pkcs11.util.ec import encode_named_curve_parameters
 
         self._refuse_unsupported(key_type)  # F23: before a session is even opened
         with pkcs11_session.session_scope() as session:
+            self._refuse_taken_label(session, label)
             if key_type == "RSA":
                 pub, _priv = session.generate_keypair(
                     KeyType.RSA, key_size, store=True, label=label,
@@ -314,6 +346,7 @@ class Pkcs11Backend(KeyBackend):
         template[Attribute.EXTRACTABLE] = False  # one-way: cannot be pulled back out
         template[Attribute.SIGN] = True
         with pkcs11_session.session_scope() as session:
+            self._refuse_taken_label(session, label)
             session.create_object(template)
         return label
 
