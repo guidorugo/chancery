@@ -465,6 +465,124 @@ def test_hsm3_session_cleared_on_error_and_reopens(app, db, hsm_config):
         assert pkcs11_session._session is not None
 
 
+# --- several processes on one token (the gunicorn workers) -------------------
+# SoftHSM re-reads the token only when a search finds its generation counter
+# changed, and a process's own object creation stores the counter it has just
+# written as "seen". A process that creates right after another process did,
+# with no search in between, never loads the other's objects — until 3.9.0 two
+# HSM-backed CAs created one after the other by different workers left one
+# worker answering "no such key" for the other's CA until the next restart.
+
+_OTHER_PROCESS = r"""
+import sys
+import pkcs11
+from pkcs11 import Attribute, KeyType
+from pkcs11.util.ec import encode_ec_public_key, encode_named_curve_parameters
+
+module, token_label, pin, key_label = sys.argv[1:5]
+with pkcs11.lib(module).get_token(token_label=token_label).open(rw=True, user_pin=pin) as session:
+    pub, _priv = session.generate_keypair(
+        KeyType.EC, 256, store=True, label=key_label, id=key_label.encode(),
+        private_template={Attribute.TOKEN: True, Attribute.PRIVATE: True, Attribute.SIGN: True},
+        public_template={Attribute.TOKEN: True, Attribute.VERIFY: True,
+                         Attribute.EC_PARAMS: encode_named_curve_parameters("secp256r1")})
+    sys.stdout.write(encode_ec_public_key(pub).hex())
+"""
+
+
+def _create_key_in_another_process(token, key_label):
+    """What the other worker does when it creates an HSM-backed CA: a P-256 key
+    pair in the same token, from a different process. Returns the public key."""
+    import subprocess
+    import sys
+    done = subprocess.run(
+        [sys.executable, "-c", _OTHER_PROCESS,
+         token["module"], token["label"], token["user_pin"], key_label],
+        check=True, capture_output=True, text=True, timeout=120)
+    return serialization.load_der_public_key(bytes.fromhex(done.stdout.strip()))
+
+
+def test_key_created_by_another_process_stays_visible(app, db, hsm_config):
+    from pkcs11 import ObjectClass
+
+    with app.app_context():
+        backend = Pkcs11Backend()
+        backend.generate_ca_key("EC", 256, label="mp-mine-1")   # this process has read the token
+        _create_key_in_another_process(hsm_config, "mp-theirs-1")
+        # Straight after the other process, with nothing in between: without
+        # the search in generate_ca_key this is what hid "mp-theirs-1".
+        backend.generate_ca_key("EC", 256, label="mp-mine-2")
+        with pkcs11_session.session_scope() as session:
+            session.get_key(object_class=ObjectClass.PRIVATE_KEY, label="mp-theirs-1")
+
+        # The same for an imported key (CA import, `flask keys migrate-to-hsm`).
+        _create_key_in_another_process(hsm_config, "mp-theirs-2")
+        backend.import_ca_key(ec.generate_private_key(ec.SECP256R1()), label="mp-mine-3")
+        with pkcs11_session.session_scope() as session:
+            session.get_key(object_class=ObjectClass.PRIVATE_KEY, label="mp-theirs-2")
+
+
+def test_a_label_is_used_once(app, db, hsm_config):
+    with app.app_context():
+        backend = Pkcs11Backend()
+        backend.generate_ca_key("EC", 256, label="mp-once")
+        with pytest.raises(ValueError, match="already holds an object labelled 'mp-once'"):
+            backend.generate_ca_key("EC", 256, label="mp-once")
+        with pytest.raises(ValueError, match="already holds an object labelled 'mp-once'"):
+            backend.import_ca_key(ec.generate_private_key(ec.SECP256R1()), label="mp-once")
+        # The refusals left the token with the one pair and a working session.
+        assert backend.destroy_key("mp-once") == 2
+
+
+def test_signing_reads_the_token_again_when_the_key_is_not_in_view(app, db, hsm_config, monkeypatch):
+    from pkcs11 import Attribute, KeyType, ObjectClass
+    from pkcs11.exceptions import NoSuchKey
+    from pkcs11.util.ec import encode_named_curve_parameters
+
+    with app.app_context():
+        backend = Pkcs11Backend()
+        with pkcs11_session.session_scope() as session:
+            list(session.get_objects({Attribute.LABEL: "mp-nothing"}))   # read the token
+        theirs = _create_key_in_another_process(hsm_config, "mp-theirs-3")
+        # Lose sight of it the way SoftHSM does: create an object in this
+        # process without searching first (the backend no longer does that).
+        with pkcs11_session.session_scope() as session:
+            session.generate_keypair(
+                KeyType.EC, 256, store=True, label="mp-direct", id=b"mp-direct",
+                private_template={Attribute.TOKEN: True, Attribute.PRIVATE: True, Attribute.SIGN: True},
+                public_template={Attribute.TOKEN: True, Attribute.VERIFY: True,
+                                 Attribute.EC_PARAMS: encode_named_curve_parameters("secp256r1")})
+            try:
+                session.get_key(object_class=ObjectClass.PRIVATE_KEY, label="mp-theirs-3")
+                out_of_view = False
+            except NoSuchKey:
+                out_of_view = True
+        if not out_of_view:
+            pytest.skip("this SoftHSM shows another process's objects without a search")
+
+        resyncs = []
+        real_resync = pkcs11_session.resync
+        monkeypatch.setattr(pkcs11_session, "resync", lambda: (resyncs.append(1), real_resync())[1])
+
+        ca = SimpleNamespace(key_type="EC", key_size=256, key_label="mp-theirs-3",
+                             key_backend="softhsm", has_signing_key=True)
+        signature = backend._hsm_sign(b"to be signed", ca)
+        theirs.verify(signature, b"to be signed", ec.ECDSA(hashes.SHA256()))
+        assert resyncs == [1]
+        # In view from now on: the next signature needs no second look.
+        theirs.verify(backend._hsm_sign(b"again", ca), b"again", ec.ECDSA(hashes.SHA256()))
+        assert resyncs == [1]
+
+        # A key that exists nowhere is still an error, after one look.
+        missing = SimpleNamespace(key_type="EC", key_size=256, key_label="mp-nowhere",
+                                  key_backend="softhsm", has_signing_key=True)
+        with pytest.raises(NoSuchKey):
+            backend._hsm_sign(b"x", missing)
+        assert resyncs == [1, 1]
+        # ...and the session works afterwards.
+        theirs.verify(backend._hsm_sign(b"after", ca), b"after", ec.ECDSA(hashes.SHA256()))
+
+
 # --- F5: Ed25519 / Ed448 (EdDSA is deterministic -> byte parity like RSA) ----
 
 @pytest.mark.parametrize("key_type,pub_cls", [("ED25519", ed25519.Ed25519PublicKey), ("ED448", ed448.Ed448PublicKey)])
