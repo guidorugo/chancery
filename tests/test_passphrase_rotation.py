@@ -187,6 +187,8 @@ class TestCli:
             r = app.test_cli_runner().invoke(args=["keys", "rotate-passphrase", "--new-file", str(path), "--yes"])
             assert r.exit_code == 0, r.output
             assert "Rotated:" in r.output and "force-recreate" in r.output
+            # the last step it prints is the check that opens every ciphertext, not one of each kind
+            assert r.output.rstrip().endswith("flask keys check-passphrase --all")
             row = AuditLog.query.filter_by(action="rotate_passphrase").first()
             assert row is not None and row.username == "cli"
             db.session.expire_all()
@@ -573,3 +575,189 @@ class TestRotationAndConcurrentChanges:
                                              input="yet-another-new-passphrase\n")
             # the running config still holds OLD, so this second run is refused — and says so, not "Note:"
             assert r.exit_code != 0 and "Note:" not in r.output
+
+
+# --------------------------------------------------------------------------
+# 3.11.0: `check-passphrase --all` opens every ciphertext, not one of each kind
+# --------------------------------------------------------------------------
+
+EARLIER = "the-passphrase-before-a-rotation"
+CA_KEYS = "certificate_authorities.private_key_enc"
+
+
+def _leave_behind(model, column, row_id, under=EARLIER):
+    """Put one row's ciphertext under another passphrase: what a rotation by
+    3.9.1 or older left of a key that was stored while it ran."""
+    row = _db.session.get(model, row_id)
+    setattr(row, column, crypto_utils.rewrap(bytes(getattr(row, column)), OLD, under))
+    _db.session.commit()
+
+
+def _second_root(name="Rot Root 2"):
+    return ca_service.create_root_ca(name=name, subject_attrs={"CN": name}, key_type="EC", key_size=256,
+                                     validity_days=3650, passphrase=OLD)
+
+
+def _by_name(report):
+    return {f"{e['table']}.{e['column']}": e for e in report}
+
+
+class TestCheckAllService:
+    def test_every_ciphertext_is_opened(self, app, db):
+        with app.app_context():
+            _seed_everything()
+            seen = []
+            report = passphrase_service.check_all(OLD, progress=seen.append)
+            names = [f"{e['table']}.{e['column']}" for e in report]
+            assert names == [f"{model.__tablename__}.{column}"
+                             for model, _attr, column, _kind in passphrase_service.registered()]
+            # one ciphertext of each registered kind; the certificate-only CA and the
+            # CSR-signed certificate hold none
+            assert [e["rows"] for e in report] == [1] * len(passphrase_service.ENCRYPTED_COLUMNS)
+            assert all(e["ok"] is True and e["failed"] == [] for e in report)
+            assert seen == report                      # reported column by column, in order
+            assert passphrase_service.count_ciphertexts() == sum(e["rows"] for e in report)
+
+    def test_a_single_key_under_another_passphrase_is_found(self, app, db):
+        """The quick check opens the oldest ciphertext of each kind and sees
+        nothing wrong; only opening every one finds the key left behind."""
+        with app.app_context():
+            root, *_ = _seed_everything()
+            second, third = _second_root(), _second_root("Rot Root 3")
+            _leave_behind(CertificateAuthority, "private_key_enc", second.id)
+            assert _by_name(passphrase_service.check(OLD))[CA_KEYS]["ok"] is True
+            full = _by_name(passphrase_service.check_all(OLD))
+            assert full[CA_KEYS] == {"table": "certificate_authorities", "column": "private_key_enc",
+                                     "kind": "CA private key", "rows": 3, "ok": False, "failed": [second.id]}
+            assert all(e["ok"] is True and e["failed"] == [] for name, e in full.items() if name != CA_KEYS)
+            assert root.id != second.id != third.id
+
+    def test_several_kinds_and_rows_are_listed_oldest_first(self, app, db):
+        with app.app_context():
+            _root, leaf, *_ = _seed_everything()
+            second, third = _second_root(), _second_root("Rot Root 3")
+            _leave_behind(CertificateAuthority, "private_key_enc", third.id)
+            _leave_behind(CertificateAuthority, "private_key_enc", second.id)
+            _leave_behind(Certificate, "private_key_enc", leaf.id)
+            _leave_behind(WebhookSettings, "secret_enc", 1)
+            full = _by_name(passphrase_service.check_all(OLD))
+            assert full[CA_KEYS]["failed"] == [second.id, third.id]
+            assert full["certificates.private_key_enc"]["failed"] == [leaf.id]
+            assert full["webhook_settings.secret_enc"]["failed"] == [1]
+            assert sum(len(e["failed"]) for e in full.values()) == 4
+
+    def test_nothing_stored_and_keyless_rows(self, app, db):
+        with app.app_context():
+            report = passphrase_service.check_all(OLD)
+            assert all(e["ok"] is None and e["rows"] == 0 and e["failed"] == [] for e in report)
+            assert passphrase_service.count_ciphertexts() == 0
+            from tests.test_ca_import import _self_signed_ca
+            from cryptography.hazmat.primitives import serialization
+            _key, cert = _self_signed_ca("Offline Root")
+            ca_service.import_ca("Offline Root", cert.public_bytes(serialization.Encoding.PEM).decode(), None, OLD)
+            # a certificate-only CA holds the empty sentinel, not a ciphertext
+            assert _by_name(passphrase_service.check_all(OLD))[CA_KEYS]["rows"] == 0
+
+
+class TestCheckAllCli:
+    def test_everything_opens(self, app, db):
+        with app.app_context():
+            _seed_everything()
+            r = app.test_cli_runner().invoke(args=["keys", "check-passphrase", "--all"])
+            assert r.exit_code == 0, r.output
+            total = len(passphrase_service.ENCRYPTED_COLUMNS)
+            assert r.output.startswith(f"Opening {total} stored ciphertext(s), about a quarter of a second each ...\n")
+            assert r.output.rstrip().endswith(f"OK: the running passphrase decrypts all {total} stored ciphertexts.")
+            assert "FAIL" not in r.output and "not opened" not in r.output
+            assert r.output.count(" ok ") == total
+
+    def test_a_key_left_behind_fails_the_full_check_only(self, app, db):
+        with app.app_context():
+            _seed_everything()
+            second = _second_root()
+            _leave_behind(CertificateAuthority, "private_key_enc", second.id)
+            runner = app.test_cli_runner()
+            quick = runner.invoke(args=["keys", "check-passphrase"])
+            assert quick.exit_code == 0, quick.output
+            assert "OK: the running passphrase decrypts every stored ciphertext kind." in quick.output
+            r = runner.invoke(args=["keys", "check-passphrase", "--all"])
+            assert r.exit_code == 1
+            line = next(l for l in r.output.splitlines() if l.startswith(CA_KEYS))
+            assert "FAIL" in line and "2 row(s)" in line
+            assert f"not opened: id {second.id}" in r.output
+            total = len(passphrase_service.ENCRYPTED_COLUMNS) + 1
+            assert f"does not open 1 of the {total} stored ciphertexts" in r.output
+            assert "another passphrase" in r.output and "README" in r.output
+            assert "does not decrypt the database" not in r.output
+            assert AuditLog.query.filter(AuditLog.action.like("%passphrase%")).count() == 0
+
+    def test_the_wrong_secret_is_still_called_the_wrong_secret(self, app, db):
+        with app.app_context():
+            _seed_everything()
+            app.config["MASTER_PASSPHRASE"] = "wrong-passphrase"
+            try:
+                r = app.test_cli_runner().invoke(args=["keys", "check-passphrase", "--all"])
+            finally:
+                app.config["MASTER_PASSPHRASE"] = OLD
+            assert r.exit_code == 1
+            assert "does not decrypt the database" in r.output
+            assert "another passphrase" not in r.output
+            assert r.output.count("FAIL") == len(passphrase_service.ENCRYPTED_COLUMNS)
+
+    def test_nothing_stored(self, app, db):
+        with app.app_context():
+            r = app.test_cli_runner().invoke(args=["keys", "check-passphrase", "--all"])
+            assert r.exit_code == 0, r.output
+            assert r.output.count("row(s)  no ciphertext") == len(passphrase_service.ENCRYPTED_COLUMNS)
+            assert "Opening" not in r.output
+            assert r.output.rstrip().endswith("OK: no ciphertext is stored.")
+
+    def test_a_long_list_of_rows_is_cut_short(self, app, db, monkeypatch):
+        with app.app_context():
+            from app.models.user import User
+            for n in range(25):
+                user = User(username=f"totp-{n}", role="csr_requester", totp_secret_enc=b"not-a-ciphertext-%d" % n)
+                user.set_password("totp-user-password")
+                _db.session.add(user)
+            _db.session.add(LdapSettings(id=1, bind_password_enc=crypto_utils.encrypt_secret("bind-pw", OLD)))
+            _db.session.commit()
+            real = crypto_utils.can_decrypt
+            monkeypatch.setattr(crypto_utils, "can_decrypt",
+                                lambda blob, passphrase: not blob.startswith(b"not-a-") and real(blob, passphrase))
+            r = app.test_cli_runner().invoke(args=["keys", "check-passphrase", "--all"])
+            assert r.exit_code == 1
+            assert "does not open 25 of the 26 stored ciphertexts" in r.output
+            listed = next(l for l in r.output.splitlines() if "not opened:" in l)
+            assert listed.count(",") == 19 and listed.rstrip().endswith("and 5 more")
+
+    def test_it_only_reads_and_never_takes_the_lock(self, file_app, other, monkeypatch):
+        _seed_light()
+        before = _snapshot()
+        audit_rows = AuditLog.query.count()
+        real = crypto_utils.can_decrypt
+        opened = []
+
+        def can_decrypt(blob, passphrase):
+            opened.append(1)
+            other.write()
+            return real(blob, passphrase)
+
+        monkeypatch.setattr(crypto_utils, "can_decrypt", can_decrypt)
+        r = file_app.test_cli_runner().invoke(args=["keys", "check-passphrase", "--all"])
+        assert r.exit_code == 0, r.output
+        assert len(opened) == 4 and other.outcomes == ["written"] * 4
+        assert other.write() == "written"            # nothing left open behind the command
+        _db.session.expire_all()
+        assert _snapshot() == before and AuditLog.query.count() == audit_rows
+
+    def test_the_rotation_points_at_the_full_check_when_a_ciphertext_does_not_open(self, app, db):
+        with app.app_context():
+            _seed_everything()
+            second = _second_root()
+            _leave_behind(CertificateAuthority, "private_key_enc", second.id)
+            r = app.test_cli_runner().invoke(args=["keys", "rotate-passphrase", "--new-file", "-", "--dry-run"],
+                                             input=NEW + "\n")
+            assert r.exit_code != 0
+            assert "nothing was changed" in r.output
+            assert "check-passphrase --all" in r.output
+

@@ -43,7 +43,7 @@ import importlib
 import logging
 
 from cryptography.fernet import InvalidToken
-from sqlalchemy import update
+from sqlalchemy import func, update
 
 from ..extensions import db
 from . import crypto_utils
@@ -108,6 +108,42 @@ def check(passphrase):
             ok = crypto_utils.can_decrypt(rows[0][1], passphrase)
         report.append({"table": model.__tablename__, "column": column, "kind": kind,
                        "rows": len(rows), "ok": ok})
+    return report
+
+
+def count_ciphertexts():
+    """How many ciphertexts the registered columns hold: what `check_all` opens."""
+    total = 0
+    for model, column_attr, _column, _kind in registered():
+        total += (db.session.query(func.count(model.id))
+                  .filter(column_attr.isnot(None), column_attr != b"").scalar())
+    return total
+
+
+def check_all(passphrase, progress=None):
+    """Try to decrypt EVERY stored ciphertext with `passphrase` (3.11.0).
+
+    `check()` opens one ciphertext per registered column. That tells a wrong
+    secret file from the right one; it cannot find a single key or secret that
+    is wrapped under another passphrase unless that happens to be the row it
+    picks. This opens them all: one PBKDF2 run each, about a quarter of a
+    second. It reads plain values and writes nothing, so it takes no database
+    lock however long it runs.
+
+    Returns `check()`'s list with one more key per column: `failed`, the ids
+    of the rows `passphrase` does not open, oldest first. `ok` is None for a
+    column without any ciphertext, False when `failed` is not empty.
+    `progress`, when given, is called with each column's entry as it is done.
+    """
+    report = []
+    for model, column_attr, column, kind in registered():
+        rows = _ciphertexts(model, column_attr)
+        failed = [row_id for row_id, blob in rows if not crypto_utils.can_decrypt(blob, passphrase)]
+        entry = {"table": model.__tablename__, "column": column, "kind": kind,
+                 "rows": len(rows), "ok": (not failed) if rows else None, "failed": failed}
+        report.append(entry)
+        if progress is not None:
+            progress(entry)
     return report
 
 
@@ -247,7 +283,8 @@ def rotate(current, new, dry_run=False, info=None):
     except InvalidToken as exc:
         db.session.rollback()
         raise PassphraseError("A ciphertext could not be decrypted with the current passphrase; "
-                              "nothing was changed.") from exc
+                              "nothing was changed. `flask keys check-passphrase --all` lists "
+                              "the rows it does not open.") from exc
     except Exception:
         db.session.rollback()
         raise
