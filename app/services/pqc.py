@@ -192,10 +192,12 @@ SEED_FORM_HINT = ("An ML-DSA private key must contain its 32-byte seed (the RFC 
                   "-in ca.key -provparam ml-dsa.output_formats=seed-only -out ca-seed.key")
 # An encrypted key cannot be looked into, so it has to arrive in the seed form.
 # The option belongs on the command that writes the key: OpenSSL re-expands a
-# seed-only key it merely re-encodes.
-ENCRYPTED_FORM_HINT = ("If the passphrase is correct, the key inside is in a form the library does "
-                       "not read (algorithm or encoding). An encrypted ML-DSA key has to be written "
-                       "in the seed-only form: openssl pkey -in ca.key -provparam "
+# seed-only key it merely re-encodes. The hint starts with the passphrase
+# because the failure it follows can also be a wrong passphrase (see
+# ca_service._load_import_private_key).
+ENCRYPTED_FORM_HINT = ("Check the key passphrase. If it is correct, the key inside is in a form the "
+                       "library does not read (algorithm or encoding). An encrypted ML-DSA key has to "
+                       "be written in the seed-only form: openssl pkey -in ca.key -provparam "
                        "ml-dsa.output_formats=seed-only -aes256 -out ca-seed.key")
 
 

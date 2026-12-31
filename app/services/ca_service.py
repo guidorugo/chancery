@@ -556,14 +556,19 @@ def _load_import_private_key(key_bytes, key_passphrase=None):
     except Exception as exc:
         converted = pqc.seed_form(key_bytes) if password is None else None  # ValueError: expanded-only
         if converted is None:
-            if password is not None and "password" in str(exc).lower():
+            if password is None:
+                raise ValueError("Failed to parse private key PEM. Ensure it is a valid PEM-encoded private key.")
+            if "password" in str(exc).lower():
                 raise ValueError("Could not decrypt the private key. Check the key passphrase.")
-            if password is not None:
-                # The library did not call it a wrong passphrase: the decrypted
-                # data is not something it reads — typically an ML-DSA key in
-                # OpenSSL's default seed + expanded form.
-                raise ValueError("Could not read the private key. " + pqc.ENCRYPTED_FORM_HINT)
-            raise ValueError("Failed to parse private key PEM. Ensure it is a valid PEM-encoded private key.")
+            # The library did not call it a wrong passphrase, which leaves two
+            # cases that cannot be told apart from here. Either the passphrase
+            # is right and the decrypted data is not something the library
+            # reads — typically an ML-DSA key in OpenSSL's default seed +
+            # expanded form — or it is wrong after all: about one wrong
+            # passphrase in 256 happens to leave valid padding behind, and the
+            # library then fails on the garbage instead of on the passphrase.
+            # The message therefore names both (3.9.1).
+            raise ValueError("Could not read the private key. " + pqc.ENCRYPTED_FORM_HINT)
         try:
             private_key = serialization.load_pem_private_key(converted, password=None)
         except Exception:

@@ -4,6 +4,7 @@ imports, PKCS#12 bundles, and chain bundles.
 Certificates here are built directly with cryptography (no DB round-trips),
 so imports are exercised exactly like foreign material would be.
 """
+import base64
 import io
 import json
 from datetime import datetime, timedelta, timezone
@@ -80,6 +81,30 @@ def _key_pem(key, password=None):
     ).decode()
 
 
+# A throwaway P-384 key as the library writes it encrypted (PBES2, PBKDF2-HMAC-
+# SHA256, AES-256-CBC) under the passphrase "key-pass". "wrong-279" is simply a
+# wrong passphrase — but the one in about 256 whose decryption happens to end in
+# valid padding, so the library fails on the garbage in front of it and does not
+# call it a wrong password. Fixed bytes, so that case runs every time instead of
+# once in a few hundred runs (3.9.1).
+_PADDING_KEY_DER_B64 = (
+    "MIIBJDBfBgkqhkiG9w0BBQ0wUjAxBgkqhkiG9w0BBQwwJAQQT5GTtxjlbIATOOHz"
+    "bFENTAICCAAwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEEA/9mDO3yagibxde"
+    "HxkpP2IEgcAY7oMRqoxrAxRRYpaeOrbxVqqbOIfyxlH18XI7Fz7VSwd3Bl4RXLTe"
+    "ETMVB/3x8HNv2QLbyS4c+Y/u+fAgmkl+49zHZgIVbD8JaDo1bL4k60SBqpHsMJcs"
+    "ayRsFW1aHNqBfz/8AlTs6r1wf7NEv4QN69zO9sE6xtKYyenv0vwgaykTU4b8pIpp"
+    "hnjuAO0Dl5Cr6LoX6x+FOQydCnY+7A3SnWPc9zE60UciMr+uOT5NCNFJVD2u7yTd"
+    "KbbmTZ2CZVE="
+)
+_PADDING_KEY_PASSPHRASE = "key-pass"
+_PADDING_WRONG_PASSPHRASE = "wrong-279"
+
+
+def _padding_key_pem():
+    body = base64.encodebytes(base64.b64decode(_PADDING_KEY_DER_B64)).decode()
+    return f"-----BEGIN ENCRYPTED PRIVATE KEY-----\n{body}-----END ENCRYPTED PRIVATE KEY-----\n".encode()
+
+
 class TestEncryptedKeyImport:
     def test_encrypted_key_roundtrip(self, db):
         key, cert = _self_signed_ca("Encrypted Root")
@@ -94,11 +119,45 @@ class TestEncryptedKeyImport:
 
     def test_wrong_key_passphrase(self, db):
         key, cert = _self_signed_ca("Enc Root 2")
-        with pytest.raises(ValueError, match="Could not decrypt"):
+        # Which of the two messages a wrong passphrase gets depends on the
+        # padding it happens to leave behind (next test); both name the passphrase.
+        with pytest.raises(ValueError, match="Check the key passphrase"):
             ca_service.import_ca(
                 "Enc Root 2", _pem(cert), _key_pem(key, b"right"), PASS,
                 key_passphrase="wrong",
             )
+
+    def test_wrong_key_passphrase_that_leaves_valid_padding(self, db):
+        pem = _padding_key_pem()
+        # the fixture is a real key: its own passphrase opens it
+        assert ca_service._load_import_private_key(pem, _PADDING_KEY_PASSPHRASE).curve.name == "secp384r1"
+        # what the library itself says about this wrong passphrase
+        with pytest.raises(ValueError) as library:
+            serialization.load_pem_private_key(pem, password=_PADDING_WRONG_PASSPHRASE.encode())
+        # whatever that is, the operator is told to check the passphrase
+        with pytest.raises(ValueError, match="Check the key passphrase") as err:
+            ca_service._load_import_private_key(pem, _PADDING_WRONG_PASSPHRASE)
+        if "password" not in str(library.value).lower():
+            # the case 3.9.0 answered with the key-form hint alone
+            assert str(err.value).startswith(
+                "Could not read the private key. Check the key passphrase. If it is correct")
+            assert "ml-dsa.output_formats=seed-only -aes256" in str(err.value)
+
+    @pytest.mark.parametrize("library_text, message", [
+        ("Incorrect password, could not decrypt key",
+         "Could not decrypt the private key. Check the key passphrase."),
+        ("Could not deserialize key data. The data may be in an incorrect format",
+         "Could not read the private key. Check the key passphrase. If it is correct"),
+    ])
+    def test_a_failure_with_a_passphrase_always_names_the_passphrase(self, db, monkeypatch,
+                                                                     library_text, message):
+        def refuse(*args, **kwargs):
+            raise ValueError(library_text)
+
+        monkeypatch.setattr(ca_service.serialization, "load_pem_private_key", refuse)
+        with pytest.raises(ValueError) as err:
+            ca_service._load_import_private_key(b"not looked at", "a passphrase")
+        assert str(err.value).startswith(message)
 
     def test_missing_passphrase_for_encrypted_key(self, db):
         key, cert = _self_signed_ca("Enc Root 3")
