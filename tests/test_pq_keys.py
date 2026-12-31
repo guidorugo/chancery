@@ -631,7 +631,7 @@ class TestImport:
             key2, _cert2, cert_pem2, _ = self._material(cn="Imported Encrypted Root")
             encrypted = key2.private_bytes(PEM, serialization.PrivateFormat.PKCS8,
                                            serialization.BestAvailableEncryption(b"key-pass")).decode()
-            with pytest.raises(ValueError, match="Could not decrypt the private key"):
+            with pytest.raises(ValueError, match="Check the key passphrase"):
                 ca_service.import_ca("Imported Encrypted Root", cert_pem2, encrypted, PASSPHRASE,
                                      key_passphrase="wrong")
             with pytest.raises(ValueError, match="is encrypted"):
@@ -672,14 +672,15 @@ class TestImport:
             with pytest.raises(ValueError, match="does not match the certificate"):
                 ca_service.import_ca("Wrong Seed", cert_pem, both.decode(), PASSPHRASE)
             # an encrypted key cannot be looked into: the seed form imports, the OpenSSL
-            # default form is refused with the command that writes the right one — and a
-            # wrong passphrase is still called a wrong passphrase
+            # default form is refused with the command that writes the right one — after
+            # the advice to check the passphrase, because about one wrong passphrase in
+            # 256 fails the same way (tests/test_ca_import.py has that case as a fixture)
             own_both = _pkcs8(key, _tlv(0x30, _tlv(0x04, key.private_bytes_raw()) + _tlv(0x04, b"\x5a" * 4032)))
             encrypted_both = _encrypt_pkcs8(own_both, b"key-pass").decode()
-            with pytest.raises(ValueError, match="Could not read the private key. If the passphrase is correct") as err:
+            with pytest.raises(ValueError, match="Could not read the private key. Check the key passphrase. If it is correct") as err:
                 ca_service.import_ca("Encrypted Both", cert_pem, encrypted_both, PASSPHRASE, key_passphrase="key-pass")
             assert "ml-dsa.output_formats=seed-only -aes256" in str(err.value)
-            with pytest.raises(ValueError, match="Could not decrypt the private key. Check the key passphrase"):
+            with pytest.raises(ValueError, match="Check the key passphrase"):
                 ca_service.import_ca("Encrypted Both", cert_pem, encrypted_both, PASSPHRASE, key_passphrase="wrong")
             assert CertificateAuthority.query.count() == 0
             encrypted_seed = _encrypt_pkcs8(seed_pem, b"key-pass").decode()

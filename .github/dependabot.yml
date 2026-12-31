@@ -21,6 +21,13 @@ updates:
     # and never the digest refresh of the current tag (3.15-alpine, #214); with the
     # minor/major bumps ignored it falls back to refreshing the 3.14-alpine digest,
     # which is what keeps the musl/zlib/CPython fixes flowing (3.8.3).
+    #
+    # Never close one of these pull requests by hand. For a digest pin the
+    # "version" Dependabot remembers is the tag, so a manually closed pull
+    # request makes it skip every later digest of that tag ("Pull request #N
+    # already exists for python with latest version 3.14-alpine") — which is how
+    # the refreshes stopped between October and December 2026 (#192). Merge the
+    # pull request, or move the pin on master and let Dependabot close it itself.
     ignore:
       - dependency-name: python
         update-types:
