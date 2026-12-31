@@ -111,6 +111,44 @@ def check(passphrase):
     return report
 
 
+def check_all(passphrase, progress=None, announce=None):
+    """Try to decrypt EVERY stored ciphertext with `passphrase` (3.11.0).
+
+    `check()` opens one ciphertext per registered column. That tells a wrong
+    secret file from the right one; it cannot find a single key or secret that
+    is wrapped under another passphrase unless that happens to be the row it
+    picks. This opens them all: one PBKDF2 run each, about a quarter of a
+    second.
+
+    The rows are read first, all of them, as plain values; the slow part
+    follows and touches the database no more. So nothing is written and no
+    lock is taken however long it runs, and what is counted, what is opened
+    and what is reported is one set of rows: the ciphertexts stored when the
+    check began. A key the running application stores meanwhile belongs to the
+    next run.
+
+    Returns `check()`'s list with one more key per column: `failed`, the ids
+    of the rows `passphrase` does not open, oldest first. `ok` is None for a
+    column without any ciphertext, False when `failed` is not empty.
+    `announce`, when given, is called once with the number of ciphertexts
+    before the first one is opened; `progress` with each column's entry as it
+    is done.
+    """
+    stored = [(model.__tablename__, column, kind, _ciphertexts(model, column_attr))
+              for model, column_attr, column, kind in registered()]
+    if announce is not None:
+        announce(sum(len(rows) for _table, _column, _kind, rows in stored))
+    report = []
+    for table, column, kind, rows in stored:
+        failed = [row_id for row_id, blob in rows if not crypto_utils.can_decrypt(blob, passphrase)]
+        entry = {"table": table, "column": column, "kind": kind,
+                 "rows": len(rows), "ok": (not failed) if rows else None, "failed": failed}
+        report.append(entry)
+        if progress is not None:
+            progress(entry)
+    return report
+
+
 def validate_new_passphrase(new, current):
     text = (new or "").strip()
     if not text:
@@ -247,7 +285,8 @@ def rotate(current, new, dry_run=False, info=None):
     except InvalidToken as exc:
         db.session.rollback()
         raise PassphraseError("A ciphertext could not be decrypted with the current passphrase; "
-                              "nothing was changed.") from exc
+                              "nothing was changed. `flask keys check-passphrase --all` lists "
+                              "the rows it does not open.") from exc
     except Exception:
         db.session.rollback()
         raise

@@ -149,11 +149,40 @@ def migrate_to_hsm(ca_id, dry_run, yes):
     click.echo(f"\nDone. {migrated} CA key(s) migrated.")
 
 
+#: `check-passphrase --all` names this many rows of a column, then counts the rest.
+CHECK_ALL_LISTED_IDS = 20
+
+
+def _check_line(entry, status):
+    name = f"{entry['table']}.{entry['column']}"
+    return f"{name:<44} {entry['rows']:>5} row(s)  {status:<13} ({entry['kind']})"
+
+
+WRONG_SECRET = ("MASTER_PASSPHRASE does not decrypt the database — the running secret is not the one the "
+                "data was written with (wrong file, or a rotation without the matching secret swap).")
+
+
 @keys_cli.command("check-passphrase")
-def check_passphrase():
-    """Confirm the running MASTER_PASSPHRASE opens every kind of stored ciphertext."""
+@click.option("--all", "every", is_flag=True,
+              help="Open every stored ciphertext instead of one of each kind, and list the rows the "
+                   "running passphrase does not open. About a quarter of a second each; reads only.")
+def check_passphrase(every):
+    """Confirm the running MASTER_PASSPHRASE opens the stored ciphertext.
+
+    Without options one ciphertext of each kind is opened: enough to tell
+    whether the secret file matches the database (after a rotation, a restore
+    from backup, a move to another host).
+
+    With --all every stored ciphertext is opened. That finds a single key or
+    secret wrapped under another passphrase, which the quick check sees only
+    if it is the one row it picks. Nothing is written and no database lock is
+    taken, so it can run while the application is in use.
+    """
     from .services import passphrase_service
-    report = passphrase_service.check(current_app.config["MASTER_PASSPHRASE"])
+    passphrase = current_app.config["MASTER_PASSPHRASE"]
+    if every:
+        return _check_every_ciphertext(passphrase_service, passphrase)
+    report = passphrase_service.check(passphrase)
     failed = False
     for entry in report:
         if entry["ok"] is None:
@@ -162,13 +191,49 @@ def check_passphrase():
             status = "ok"
         else:
             status, failed = "FAIL", True
-        name = f"{entry['table']}.{entry['column']}"
-        click.echo(f"{name:<44} {entry['rows']:>5} row(s)  {status:<13} ({entry['kind']})")
+        click.echo(_check_line(entry, status))
     if failed:
-        raise click.ClickException(
-            "MASTER_PASSPHRASE does not decrypt the database — the running secret is not the one the "
-            "data was written with (wrong file, or a rotation without the matching secret swap).")
+        raise click.ClickException(WRONG_SECRET)
     click.echo("OK: the running passphrase decrypts every stored ciphertext kind.")
+
+
+def _check_every_ciphertext(passphrase_service, passphrase):
+    """`check-passphrase --all`: one line per kind as it is finished, the rows
+    that do not open under it, and a verdict that tells a wrong secret (nothing
+    opens) from single rows left under another passphrase."""
+
+    def show(entry):
+        if entry["ok"] is None:
+            click.echo(_check_line(entry, "no ciphertext"))
+            return
+        click.echo(_check_line(entry, "ok" if entry["ok"] else "FAIL"))
+        ids = entry["failed"]
+        if ids:
+            listed = ", ".join(str(row_id) for row_id in ids[:CHECK_ALL_LISTED_IDS])
+            more = len(ids) - CHECK_ALL_LISTED_IDS
+            click.echo(f"    not opened: id {listed}" + (f" and {more} more" if more > 0 else ""))
+
+    def announce(count):
+        if count:
+            # the lines below appear one kind at a time; a kind with thousands of rows takes minutes
+            click.echo(f"Opening {count} stored ciphertext(s), about a quarter of a second each ...")
+
+    report = passphrase_service.check_all(passphrase, progress=show, announce=announce)
+    total = sum(entry["rows"] for entry in report)
+    failed = sum(len(entry["failed"]) for entry in report)
+    if not total:
+        click.echo("OK: no ciphertext is stored.")
+    elif not failed:
+        click.echo(f"OK: the running passphrase decrypts all {total} stored ciphertexts.")
+    elif failed == total:
+        raise click.ClickException(WRONG_SECRET)
+    else:
+        raise click.ClickException(
+            f"The running MASTER_PASSPHRASE does not open {failed} of the {total} stored ciphertexts "
+            "(the rows are listed above); it opens the others. Those rows are wrapped under another "
+            "passphrase — for example the one in use before a rotation that release 3.9.1 or older ran "
+            "while the key was being stored. What they belong to cannot be used until it is re-wrapped: "
+            "see 'A key left under an earlier passphrase' in the README.")
 
 
 @keys_cli.command("rotate-passphrase")
@@ -183,8 +248,8 @@ def rotate_passphrase(new_file, dry_run, yes):
     `--new-file -` fed from that file, replace secrets/master_passphrase with
     it, then `docker compose up -d --force-recreate`. Between the commit and
     the recreate the app cannot decrypt anything (issuance/OCSP fail), so do
-    the three steps back to back. `flask keys check-passphrase` afterwards
-    confirms the swap.
+    the three steps back to back. `flask keys check-passphrase --all`
+    afterwards confirms that the new passphrase opens every stored key.
 
     Takes about a second per stored key. The app stays usable meanwhile: the
     database is locked only for the final write.
@@ -233,7 +298,7 @@ def rotate_passphrase(new_file, dry_run, yes):
     click.echo("  1. replace the secret file with the new value, e.g.")
     click.echo("       cp secrets/master_passphrase.new secrets/master_passphrase && chmod 600 secrets/master_passphrase")
     click.echo("  2. docker compose up -d --force-recreate   (a bind-mounted secret needs the recreate)")
-    click.echo("  3. docker compose exec -u app app flask keys check-passphrase")
+    click.echo("  3. docker compose exec -u app app flask keys check-passphrase --all")
 
 
 certs_cli = AppGroup("certs", help="Certificate lifecycle utilities.")
@@ -495,15 +560,20 @@ def crl_refresh(refresh_all):
 
     Cron this (e.g. daily) to keep published CRLs fresh without a built-in
     scheduler; --all forces regeneration regardless of expiry.
+
+    A CA whose CRL cannot be signed (its key does not decrypt, the HSM does
+    not answer) is reported and the command goes on with the next one; it
+    then ends with exit code 1.
     """
     from datetime import datetime, timezone
     from cryptography import x509
+    from cryptography.fernet import InvalidToken
     from .models.ca import CertificateAuthority
     from .services import crl_service
 
     secret = current_app.config["MASTER_PASSPHRASE"]
     now = datetime.now(timezone.utc)
-    refreshed = 0
+    refreshed = failed = 0
     for ca in CertificateAuthority.query.filter_by(is_revoked=False).all():
         if not ca.has_signing_key or ca.approval_status == "pending":
             continue
@@ -515,13 +585,32 @@ def crl_refresh(refresh_all):
             except Exception:
                 stale = True
         if refresh_all or stale:
-            crl_service.generate_crl(ca, secret)
+            try:
+                crl_service.generate_crl(ca, secret)
+            except Exception as exc:
+                # One CA that cannot sign must not leave the CAs after it with a
+                # stale CRL (until 3.10.0 the command ended here, with a traceback).
+                db.session.rollback()
+                ca_id, name = ca.id, ca.name
+                if isinstance(exc, InvalidToken):
+                    reason = ("its private key could not be decrypted with the running MASTER_PASSPHRASE "
+                              "(`flask keys check-passphrase --all` lists every stored key it does not open)")
+                else:
+                    reason = f"{type(exc).__name__}: {exc}".rstrip(": ")
+                failed += 1
+                _cli_audit("crl_refresh_failed", "ca", ca_id,
+                           {"trigger": "cli", "all": refresh_all, "error": reason[:200]})
+                db.session.commit()
+                click.echo(f"FAILED [{ca_id}] {name}: {reason}", err=True)
+                continue
             _cli_audit("crl_refreshed", "ca", ca.id,
                        {"trigger": "cli", "all": refresh_all, "crl_number": ca.crl_number})
             db.session.commit()
             refreshed += 1
             click.echo(f"Refreshed CRL for [{ca.id}] {ca.name}")
     click.echo(f"Done. {refreshed} CRL(s) refreshed.")
+    if failed:
+        raise click.ClickException(f"{failed} CRL(s) could not be regenerated; they are listed above as FAILED.")
 
 
 scheduler_cli = AppGroup("scheduler", help="Background scheduler (2.17.0, F8).")

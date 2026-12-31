@@ -309,7 +309,7 @@ Turning enforcement off again (`REQUIRE_2FA=off`) keeps every enrolment in place
 
 ## Rotating the master passphrase
 
-Every stored private key and secret (software CA keys, escrowed leaf keys, the LDAP bind password, the webhook secret) is wrapped under `MASTER_PASSPHRASE`. To move to a new passphrase without exporting anything:
+Every stored private key and secret (software CA keys, delegated OCSP responder keys, escrowed leaf keys, the LDAP bind password, the webhook secret, TOTP secrets, ACME external-account-binding keys) is wrapped under `MASTER_PASSPHRASE`. To move to a new passphrase without exporting anything:
 
 ```bash
 # 1. generate the new value next to the old one (never on a command line)
@@ -324,13 +324,60 @@ docker compose exec -T -u app app flask keys rotate-passphrase --new-file - < se
 mv secrets/master_passphrase.new secrets/master_passphrase
 docker compose up -d --force-recreate
 
-# 4. confirm
-docker compose exec -u app app flask keys check-passphrase
+# 4. confirm: open every stored ciphertext with the new passphrase
+docker compose exec -u app app flask keys check-passphrase --all
 ```
 
 Step 2 takes about a second for each stored key. The application stays usable meanwhile: the database is locked only for the final write, which takes milliseconds, and a key or secret the application stores or replaces while the command is still computing is re-wrapped as well (the command says how many, and the `rotate_passphrase` audit entry records it as `changed_meanwhile`). Up to 3.9.1 the write lock was held for most of the run, a dry run included: the scheduler logged `database is locked` and a request that had to write could fail. What no command can cover is a key the application stores *after* step 2 has finished and before step 3 — it would still be wrapped under the old passphrase — which is the second reason to do step 3 at once.
 
-`check-passphrase` also tells you, after a restore from backup, whether the running secret matches the database. HSM-backed CA keys live in the token and are not affected by the passphrase.
+`check-passphrase` without options opens one ciphertext of each kind. That is quick, and it is what tells you, after a restore from backup or a move to another host, whether the running secret matches the database. **`check-passphrase --all`** opens every stored ciphertext, lists the rows the running passphrase does not open, and exits with an error when there are any. It takes about a quarter of a second for each stored key or secret, only reads, and takes no database lock, so it can run while the application is in use. It is the check to run after a rotation: it also finds a key the application stored between steps 2 and 3. HSM-backed CA keys live in the token and are not affected by the passphrase.
+
+### A key left under an earlier passphrase
+
+A stored key that the running passphrase does not open belongs to something that cannot be used: a CA that cannot sign (its CRL and every issuance fail), a certificate whose key cannot be exported. Two ways lead there. A key the application stored after `rotate-passphrase` had finished and before the container was recreated is still under the old passphrase. And up to release 3.9.1 a CA created or imported during the first seconds of a rotation kept its key under the old passphrase as well. The quick check does not see either unless that row happens to be the one it opens; `--all` does:
+
+```text
+Opening 8 stored ciphertext(s), about a quarter of a second each ...
+certificate_authorities.private_key_enc          2 row(s)  FAIL          (CA private key)
+    not opened: id 3
+certificates.private_key_enc                     1 row(s)  ok            (escrowed leaf private key)
+…
+Error: The running MASTER_PASSPHRASE does not open 1 of the 8 stored ciphertexts (the rows are listed above); it opens the others. …
+```
+
+When nothing at all opens, the secret file itself is the wrong one, and the command says that instead.
+
+<details>
+<summary>Re-wrapping such a row</summary>
+
+The key is intact; it needs the passphrase it was stored under. Put that passphrase in `data/earlier_passphrase`, readable by the container's `app` user (uid 1000), copy the table, the column and the id from the output above into the first line of the script, and run:
+
+```bash
+docker compose exec -T -u app app python - <<'EOF'
+TABLE, COLUMN, ROW_ID = "certificate_authorities", "private_key_enc", 0
+
+from app import create_app
+from app.extensions import db
+from app.services import crypto_utils, passphrase_service
+
+earlier = open("/app/data/earlier_passphrase", encoding="utf-8").read().strip()
+app = create_app()
+with app.app_context():
+    model = next(m for m, _attr, column, _kind in passphrase_service.registered()
+                 if m.__tablename__ == TABLE and column == COLUMN)
+    row = db.session.get(model, ROW_ID)
+    current = app.config["MASTER_PASSPHRASE"]
+    blob = crypto_utils.rewrap(bytes(getattr(row, COLUMN)), earlier, current)
+    assert crypto_utils.can_decrypt(blob, current)
+    setattr(row, COLUMN, blob)
+    db.session.commit()
+    print("re-wrapped", TABLE, COLUMN, "id", ROW_ID)
+EOF
+```
+
+It stops with an error, and writes nothing, unless the earlier passphrase opens that row. Afterwards delete `data/earlier_passphrase` and run `check-passphrase --all` again.
+
+</details>
 
 ## Hardware-Backed Keys (SoftHSM / PKCS#11)
 
@@ -865,10 +912,10 @@ Operational commands run through the Flask CLI inside the container. Run them **
 | `flask certs recompute-expiry [--dry-run]` | One-time backfill of the stored `not_after` for certificates issued before 2.5.0 |
 | `flask certs backfill-issuers [--dry-run]` | One-time backfill of CSR signer / certificate issuer from the audit log (2.11.0) |
 | `flask scheduler status` / `flask scheduler tick [--force]` | Show the scheduler lease, each job's last run and the config, or run one pass now (`--force` also runs the daily expiry-events pass regardless of when it last ran) |
-| `flask crl refresh [--all]` | Regenerate stale CRLs (or all of them) by hand — the built-in scheduler does this automatically |
+| `flask crl refresh [--all]` | Regenerate stale CRLs (or all of them) by hand — the built-in scheduler does this automatically. A CA whose CRL cannot be signed is reported as `FAILED` (audit `crl_refresh_failed`) and the command goes on with the next one; it then ends with exit code 1 |
 | `flask ocsp rotate-responders [--ca-id N] [--force]` | Issue/renew delegated OCSP responder certificates (the scheduler does this hourly when `OCSP_DELEGATED_RESPONDER` is on) |
 | `flask profiles list` / `export` / `import <file> [--replace]` | List certificate profiles, dump them as JSON, or import (upsert by key) |
-| `flask keys check-passphrase` | Verify the running `MASTER_PASSPHRASE` opens every kind of stored ciphertext |
+| `flask keys check-passphrase [--all]` | Verify the running `MASTER_PASSPHRASE` opens every kind of stored ciphertext; `--all` opens every stored ciphertext and lists the rows it does not open |
 | `flask keys rotate-passphrase --new-file <path\|-> [--dry-run] [--yes]` | Re-wrap every stored key and secret under a new passphrase; computed without a database lock, written in one short transaction (see *Rotating the master passphrase*) |
 | `flask keys migrate-to-hsm [--ca-id N] [--dry-run] [--yes]` | Move software-backed CA keys into the SoftHSM token (one-way). `--yes` skips the prompt only together with `--ca-id`; if the token fails the post-import signing check, the token object is removed and the software key is left untouched. A CA with a post-quantum (ML-DSA) key cannot go into the token: a bulk run skips it and says so, `--ca-id` on one is an error |
 | `flask users unlock <username>` | Clear a login lockout / failed-attempt counter from the shell — for when the locked account is the only admin and nobody can unlock it from the Users page |
