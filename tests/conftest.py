@@ -64,6 +64,11 @@ def app():
 def db(app):
     with app.app_context():
         _db.create_all()
+        # The scheduler remembers, per process, which failing CAs it has
+        # reported (3.11.1). The app lives for the whole session and every
+        # test gets a new database with the ids starting over, so that memory
+        # has to go with the database.
+        app.extensions.pop("chancery_scheduler_reported", None)
         yield _db
         _db.session.rollback()
         _db.drop_all()
