@@ -13,7 +13,7 @@ from ..extensions import db
 from ..models.ca import CertificateAuthority
 from ..models.csr import CertificateSigningRequest
 from ..responses import api_error, wants_json
-from ..services import (csr_service, cert_service, audit_service, dual_control_service,
+from ..services import (csr_service, cert_service, crypto_utils, audit_service, dual_control_service,
                         public_url, profile_service, listing, pqc)
 from ..services.crypto_utils import key_info
 from ..services.policy import public_key_of
@@ -353,6 +353,11 @@ def sign(csr_id):
             # G7-2: policy refusals (PoP failure, weak key, validity cap, bad
             # SAN, expired CA) are 400s, not "unexpected error" 500s.
             return _err(str(e))
+        except crypto_utils.CaKeyNotDecrypted as e:
+            # A known state with a way out, so the answer names it and the log
+            # gets one line; the traceback is for the unexpected, below (3.11.2).
+            logger.error("CSR %s not signed: %s", csr_id, e)
+            return _err(f"The CSR was not signed: {e}.", 500)
         except Exception:
             logger.exception("Error signing CSR")
             return _err("An unexpected error occurred while signing the CSR.", 500)

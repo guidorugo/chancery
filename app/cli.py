@@ -646,6 +646,10 @@ def ocsp_rotate_responders(ca_id, force):
 
     Without --force only CAs whose responder is missing, expired or within
     OCSP_RESPONDER_RENEW_BEFORE_DAYS of expiry get a new one.
+
+    A CA whose responder cannot be issued (its key does not decrypt, the HSM
+    does not answer) is reported and the command goes on with the next one; it
+    then ends with exit code 1.
     """
     from .models.ca import CertificateAuthority
     from .services import crypto_utils, ocsp_service
@@ -659,11 +663,12 @@ def ocsp_rotate_responders(ca_id, force):
         raise click.ClickException(f"CA {ca_id} not found or not signing-capable.")
     if not ocsp_service.delegated_enabled():
         click.echo("Note: OCSP_DELEGATED_RESPONDER is off — responses still use the CA key until it is enabled.")
-    rotated = 0
+    rotated = failed = 0
     for ca in cas:
         if ocsp_service.ca_expired(ca):
             click.echo(f"CA {ca.id} ({ca.name}): expired — skipped")
             continue
+        failing_id, name = ca.id, ca.name   # read now: a rollback expires the row
         try:
             if ocsp_service.ensure_responder(ca, secret, force=force):
                 _cli_audit("ocsp_responder_rotated", target_type="ca", target_id=ca.id,
@@ -677,8 +682,18 @@ def ocsp_rotate_responders(ca_id, force):
             db.session.rollback()
             # failure_reason: never empty — `{exc}` alone printed nothing after
             # the dash for a key that did not decrypt (until 3.11.0).
-            click.echo(f"CA {ca.id} ({ca.name}): FAILED — {crypto_utils.failure_reason(exc)}", err=True)
+            reason = crypto_utils.failure_reason(exc)
+            failed += 1
+            # Audited and counted like a CRL that `flask crl refresh` could not
+            # sign: until 3.11.1 the line on stderr was all there was, and a cron
+            # job saw exit code 0.
+            _cli_audit("ocsp_responder_failed", "ca", failing_id,
+                       {"trigger": "cli", "force": force, "error": reason[:200]})
+            db.session.commit()
+            click.echo(f"CA {failing_id} ({name}): FAILED — {reason}", err=True)
     click.echo(f"Rotated {rotated} responder(s).")
+    if failed:
+        raise click.ClickException(f"{failed} responder(s) could not be issued; they are listed above as FAILED.")
 
 
 api_token_cli = AppGroup("api-token", help="Scoped API tokens (2.26.0, F12).")

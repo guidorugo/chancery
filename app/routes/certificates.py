@@ -214,6 +214,11 @@ def create():
             # Invalid input (e.g. a bad subject field or out-of-range validity)
             # — surface the specific reason as a 400 rather than a generic 500.
             return _err(str(e))
+        except crypto_utils.CaKeyNotDecrypted as e:
+            # A known state with a way out, so the answer names it and the log
+            # gets one line; the traceback is for the unexpected, below (3.11.2).
+            logger.error("Certificate not issued: %s", e)
+            return _err(f"The certificate was not issued: {e}.", 500)
         except Exception:
             logger.exception("Error creating certificate")
             return _err("An unexpected error occurred while creating the certificate.", 500)
@@ -418,6 +423,10 @@ def renew(cert_id):
     except ValueError as e:
         db.session.rollback()
         return _err(str(e))
+    except crypto_utils.CaKeyNotDecrypted as e:
+        db.session.rollback()
+        logger.error("Certificate %s not renewed: %s", cert_id, e)
+        return _err(f"The certificate was not renewed: {e}.", 500)
     except Exception:
         db.session.rollback()
         logger.exception("Error renewing certificate")
