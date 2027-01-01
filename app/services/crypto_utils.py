@@ -218,6 +218,18 @@ class ResponderKeyNotDecrypted(StoredKeyNotDecrypted):
             f"(`flask ocsp rotate-responders{option} --force` issues a new responder)"))
 
 
+class CertificateKeyNotDecrypted(StoredKeyNotDecrypted):
+    """The escrowed private key of a certificate did not open (3.11.3). Nothing
+    signs with such a key; it is read where it is exported."""
+
+    def __init__(self, certificate_id=None):
+        self.certificate_id = certificate_id
+        which = f"certificate {certificate_id}" if certificate_id is not None else "this certificate"
+        super().__init__(None, (
+            f"the private key of {which} could not be decrypted with the running MASTER_PASSPHRASE "
+            "(`flask keys check-passphrase --all` lists every stored key it does not open)"))
+
+
 def failure_reason(exc) -> str:
     """Why something failed, as one line that is never empty — for an audit
     detail, a log line or a message shown to an administrator.
@@ -240,6 +252,30 @@ def log_failure(logger, message, *args, exc):
     anything else, because that is unexpected."""
     logger.error(message + ": %s", *args, failure_reason(exc),
                  exc_info=None if isinstance(exc, StoredKeyNotDecrypted) else exc)
+
+
+def decrypt_ca_key(ca, passphrase: str):
+    """The private key of a software CA — or CaKeyNotDecrypted, which names the
+    CA and says where to look, when the passphrase does not open it (pyca's
+    own InvalidToken has no text at all; `from None` because the original adds
+    a second traceback and nothing else).
+
+    Every reader of a CA key goes through here: the software key backend, to
+    sign, and since 3.11.3 the two exports and the move into the HSM token,
+    which used to decrypt on their own and failed with the bare exception."""
+    try:
+        return decrypt_private_key(ca.private_key_enc, passphrase)
+    except InvalidToken:
+        raise CaKeyNotDecrypted(getattr(ca, "id", None)) from None
+
+
+def decrypt_certificate_key(certificate, passphrase: str):
+    """The escrowed private key of a certificate, or CertificateKeyNotDecrypted
+    (3.11.3) — for the key download and the PKCS#12 export."""
+    try:
+        return decrypt_private_key(certificate.private_key_enc, passphrase)
+    except InvalidToken:
+        raise CertificateKeyNotDecrypted(getattr(certificate, "id", None)) from None
 
 
 def decrypt_payload(encrypted_data: bytes, passphrase: str) -> bytes:

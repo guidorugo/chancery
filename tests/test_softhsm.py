@@ -914,3 +914,113 @@ def test_migrate_to_hsm_leaves_post_quantum_cas_alone(app, db, hsm_config, relea
         # with nothing else to migrate, the bulk run ends cleanly
         result = runner.invoke(args=["keys", "migrate-to-hsm"])
         assert result.exit_code == 0 and "No software-keyed CAs to migrate." in result.output
+
+
+# --- 3.11.3: a key generated for a CA that was then not created ----------------
+# (tests/test_signing_failure_leftovers.py has these against a stand-in token,
+# with every way the creation can fail; here the token is a real one.)
+
+def _objects_in_token():
+    with pkcs11_session.session_scope() as session:
+        return len(list(session.get_objects({})))
+
+
+def _left_behind(ca):
+    """Put a software CA's key under another passphrase than the running one."""
+    from app.services import crypto_utils
+    ca.private_key_enc = crypto_utils.rewrap(bytes(ca.private_key_enc), PASSPHRASE, "the-passphrase-of-an-earlier-day")
+    ca_service.db.session.commit()
+    return ca
+
+
+def test_no_key_pair_stays_in_the_token_when_the_parent_cannot_sign(app, db, hsm_config, caplog):
+    """What was seen on a deployment: an intermediate with its key in the HSM
+    under a parent whose key the running passphrase does not open left two
+    objects in the token — a key pair that no CA refers to."""
+    import logging
+
+    from app.services.crypto_utils import CaKeyNotDecrypted
+
+    with app.app_context():
+        parent = _left_behind(ca_service.create_root_ca(
+            name="Cannot Sign", subject_attrs={"CN": "Cannot Sign"}, key_type="EC", key_size=256,
+            validity_days=3650, passphrase=PASSPHRASE, backend="software"))
+        before = _objects_in_token()
+        caplog.set_level(logging.WARNING)
+        with pytest.raises(CaKeyNotDecrypted):
+            ca_service.create_intermediate_ca(
+                "Never Created", parent, {"CN": "Never Created"}, "EC", 256, 365, PASSPHRASE, backend="softhsm")
+        assert _objects_in_token() == before
+        assert ca_service.CertificateAuthority.query.filter_by(name="Never Created").count() == 0
+        removed = [r.getMessage() for r in caplog.records if r.name == "app.services.ca_service"]
+        assert len(removed) == 1 and "from the HSM token (2 object(s))" in removed[0]
+
+
+@pytest.mark.parametrize("key_type,key_size", [("RSA", 2048), ("EC", 384), ("ED25519", 256)])
+def test_no_key_pair_stays_in_the_token_when_the_request_is_refused_late(app, db, hsm_config, key_type, key_size):
+    """The parent's path length is checked after the child's key exists."""
+    with app.app_context():
+        parent = ca_service.create_root_ca(
+            name=f"No Sub-CAs {key_type}", subject_attrs={"CN": "No Sub-CAs"}, key_type="EC", key_size=256,
+            validity_days=3650, passphrase=PASSPHRASE, backend="softhsm", path_length=0)
+        before = _objects_in_token()
+        with pytest.raises(ValueError, match="path length is 0"):
+            ca_service.create_intermediate_ca(
+                f"Refused {key_type}", parent, {"CN": "Refused"}, key_type, key_size, 365, PASSPHRASE,
+                backend="softhsm")
+        assert _objects_in_token() == before
+        # the parent's own key is untouched: it still signs
+        crl_service.generate_crl(parent, PASSPHRASE)
+
+
+def test_a_created_hsm_ca_keeps_its_key_pair(app, db, hsm_config):
+    with app.app_context():
+        before = _objects_in_token()
+        root = ca_service.create_root_ca(
+            name="Kept Root", subject_attrs={"CN": "Kept Root"}, key_type="EC", key_size=256,
+            validity_days=3650, passphrase=PASSPHRASE, backend="softhsm")
+        child = ca_service.create_intermediate_ca(
+            "Kept Child", root, {"CN": "Kept Child"}, "EC", 256, 365, PASSPHRASE, backend="softhsm")
+        assert _objects_in_token() == before + 4
+        leaf = cert_service.create_certificate(child, {"CN": "kept.example"}, [], 30, PASSPHRASE,
+                                               key_type="EC", key_size=256)
+        x509.load_pem_x509_certificate(leaf.certificate_pem.encode()).verify_directly_issued_by(
+            x509.load_pem_x509_certificate(child.certificate_pem.encode()))
+
+
+def test_create_route_leaves_no_key_pair_behind(client, admin_user, app, db, hsm_config):
+    with app.app_context():
+        parent = _left_behind(ca_service.create_root_ca(
+            name="Route Cannot Sign", subject_attrs={"CN": "Route Cannot Sign"}, key_type="EC", key_size=256,
+            validity_days=3650, passphrase=PASSPHRASE, backend="software"))
+        parent_id = parent.id
+        before = _objects_in_token()
+    client.post("/auth/login", data={"username": "testadmin", "password": "adminpass"})
+    resp = client.post("/ca/create", headers={"Accept": "application/json"}, data={
+        "mode": "generate", "name": "Route Never Created", "cn": "Route Never Created", "key_type": "EC",
+        "key_size": "256", "validity_days": "365", "ca_type": "intermediate", "parent_id": str(parent_id),
+        "key_backend": "softhsm"})
+    assert resp.status_code == 500
+    assert resp.get_json()["error"].startswith(f"The CA was not created: the private key of CA {parent_id} could not")
+    with app.app_context():
+        assert _objects_in_token() == before
+        assert ca_service.CertificateAuthority.query.filter_by(name="Route Never Created").count() == 0
+
+
+def test_migrate_to_hsm_names_a_key_that_does_not_decrypt(app, db, hsm_config):
+    """Until 3.11.3 this was pyca's InvalidToken and a traceback."""
+    with app.app_context():
+        ca = _left_behind(ca_service.create_root_ca(
+            name="Migrate Left Behind", subject_attrs={"CN": "Migrate Left Behind"}, key_type="EC", key_size=256,
+            validity_days=3650, passphrase=PASSPHRASE, backend="software"))
+        ca_id, ciphertext = ca.id, bytes(ca.private_key_enc)
+        before = _objects_in_token()
+        result = app.test_cli_runner().invoke(args=["keys", "migrate-to-hsm", "--ca-id", str(ca_id), "--yes"])
+        assert result.exit_code == 1 and "Traceback" not in result.output
+        assert (f"[{ca_id}] Migrate Left Behind was not migrated: the private key of CA {ca_id} could not be "
+                "decrypted with the running MASTER_PASSPHRASE") in result.output
+        assert "Its key stays where it is (0 CA key(s) migrated before the failure)." in result.output
+        db.session.expire_all()
+        stored = db.session.get(ca_service.CertificateAuthority, ca_id)
+        assert stored.key_backend == "software" and bytes(stored.private_key_enc) == ciphertext
+        assert _objects_in_token() == before

@@ -86,7 +86,7 @@ EVENT_CATALOG = {
         ("acme_challenge_validated", "ACME challenge validated"),
         ("acme_challenge_failed", "ACME challenge failed"),
         ("acme_certificate_issued", "Certificate issued through ACME"),
-        ("acme_issuance_failed", "ACME finalize refused"),
+        ("acme_issuance_failed", "ACME order not fulfilled (CSR refused, or the CA could not sign)"),
         ("acme_certificate_revoked", "Certificate revoked through ACME"),
     ],
     "Audit integrity": [

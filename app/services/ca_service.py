@@ -1,5 +1,7 @@
 import json
+import logging
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 from cryptography import x509
@@ -8,17 +10,65 @@ from cryptography.x509.oid import ExtensionOID
 
 from ..extensions import db
 from ..models.ca import CertificateAuthority
-from .crypto_utils import encrypt_private_key, decrypt_private_key, key_info
+from .crypto_utils import decrypt_ca_key, encrypt_private_key, failure_reason, key_info, log_failure
 from .policy import (enforce_key_strength, enforce_public_key_strength,
                      bounded_not_after, build_subject, public_key_of)
 from .keybackend import get_backend, backend_for_ca, default_backend_name
 from . import certificate_policies, name_constraints, pqc
 from ..models.ca_certificate import CaCertificate
 
+logger = logging.getLogger(__name__)
+
 
 def _key_label():
     """Unique PKCS#11 object label for a new CA key (HSM backends)."""
     return "ca-" + uuid.uuid4().hex
+
+
+@contextmanager
+def _kept_only_with_its_ca(backend, label):
+    """Around everything between the generation of a new CA's key and the
+    commit that stores the CA.
+
+    The key has to exist before the certificate can be built and signed, and a
+    key generated in the HSM token is in the token from that moment. Whatever
+    went wrong afterwards — the parent's key does not decrypt, the parent's
+    path length allows no sub-CA, the token does not answer, the name was
+    taken in the meantime, the worker is stopped — used to leave a key pair
+    there that no CA refers to and nothing in the application removes
+    (until 3.11.3). Now it is taken out again before the error goes on to the
+    caller. A software key is part of the row that was not stored: for that
+    backend this does nothing at all.
+
+    Not around anything after the commit: from there on the key belongs to a
+    CA that exists."""
+    try:
+        yield
+    except BaseException:
+        if backend.keeps_keys_outside_the_row:
+            _remove_key_without_ca(backend, label)
+        raise
+
+
+def _remove_key_without_ca(backend, label):
+    """Remove the token objects labelled `label` — unless a stored CA refers
+    to them. Removing a key cannot be undone, so the database is asked first
+    and has the last word: whatever was raised, and whenever, a key that a
+    committed CA points at stays where it is. Never raises; a key that could
+    not be removed is named in the log."""
+    try:
+        db.session.rollback()   # the failed transaction, if any; nothing of it was to be kept
+        if db.session.query(CertificateAuthority.id).filter_by(key_label=label).first() is not None:
+            return
+        removed = backend.destroy_key(label)
+    except Exception:
+        logger.exception("The key generated for a CA that was then not created could not be removed "
+                         "from the HSM token: its objects are labelled %s", label)
+        return
+    if removed:
+        logger.warning("Removed the key labelled %s from the HSM token (%d object(s)): the CA it was "
+                       "generated for was not created", label, removed)
+
 
 MAX_PEM_SIZE = 64 * 1024  # 64KB
 
@@ -31,16 +81,27 @@ def publish_initial_crl(ca, passphrase):
 
     Skipped for dual-control pending CAs (they cannot sign yet); the approve
     route publishes their first CRL instead.
+
+    Returns None when the CRL was published or was not due, and otherwise the
+    reason it could not be generated (3.11.3; `crypto_utils.failure_reason`),
+    which is also what the log line ends with — a traceback comes with it
+    unless the cause is a key that does not decrypt. Up to 3.11.2 the line
+    was a bare *Initial CRL generation failed for CA N*. The approval of a
+    pending CA passes the reason on as a warning; for a CA created or imported
+    a moment ago the key was stored under the running passphrase, and the
+    scheduler makes up for whatever else went wrong at its next pass.
     """
     if not ca or not ca.has_signing_key or ca.approval_status == "pending":
-        return
+        return None
     from . import crl_service
-    import logging
+    ca_id = ca.id
     try:
         crl_service.generate_crl(ca, passphrase)
-    except Exception:
+    except Exception as exc:
         db.session.rollback()
-        logging.getLogger(__name__).warning("Initial CRL generation failed for CA %s", ca.id)
+        log_failure(logger, "Initial CRL generation failed for CA %s", ca_id, exc=exc)
+        return failure_reason(exc)
+    return None
 
 
 def create_root_ca(name, subject_attrs, key_type, key_size, validity_days, passphrase,
@@ -60,83 +121,84 @@ def create_root_ca(name, subject_attrs, key_type, key_size, validity_days, passp
     label = _key_label()
     public_key, key_ref = kb.generate_ca_key(
         key_type, key_size, label=label, secret=passphrase)
-    key_type, key_size = key_info(public_key)  # canonical (Edwards and ML-DSA keys have a fixed size)
+    with _kept_only_with_its_ca(kb, label):
+        key_type, key_size = key_info(public_key)  # canonical (Edwards and ML-DSA keys have a fixed size)
 
-    subject = build_subject(subject_attrs)
-    now = datetime.now(timezone.utc)
-    not_after = bounded_not_after(now, validity_days, is_ca=True)  # B4
-    serial = x509.random_serial_number()
+        subject = build_subject(subject_attrs)
+        now = datetime.now(timezone.utc)
+        not_after = bounded_not_after(now, validity_days, is_ca=True)  # B4
+        serial = x509.random_serial_number()
 
-    builder = (
-        x509.CertificateBuilder()
-        .subject_name(subject)
-        .issuer_name(subject)
-        .public_key(public_key)
-        .serial_number(serial)
-        .not_valid_before(now)
-        .not_valid_after(not_after)
-        .add_extension(
-            x509.BasicConstraints(ca=True, path_length=path_length),
-            critical=True,
+        builder = (
+            x509.CertificateBuilder()
+            .subject_name(subject)
+            .issuer_name(subject)
+            .public_key(public_key)
+            .serial_number(serial)
+            .not_valid_before(now)
+            .not_valid_after(not_after)
+            .add_extension(
+                x509.BasicConstraints(ca=True, path_length=path_length),
+                critical=True,
+            )
+            .add_extension(
+                x509.KeyUsage(
+                    digital_signature=True,
+                    key_cert_sign=True,
+                    crl_sign=True,
+                    content_commitment=False,
+                    key_encipherment=False,
+                    data_encipherment=False,
+                    key_agreement=False,
+                    encipher_only=False,
+                    decipher_only=False,
+                ),
+                critical=True,
+            )
+            .add_extension(
+                x509.SubjectKeyIdentifier.from_public_key(public_key),
+                critical=False,
+            )
+            .add_extension(
+                x509.AuthorityKeyIdentifier.from_issuer_public_key(public_key),
+                critical=False,
+            )
         )
-        .add_extension(
-            x509.KeyUsage(
-                digital_signature=True,
-                key_cert_sign=True,
-                crl_sign=True,
-                content_commitment=False,
-                key_encipherment=False,
-                data_encipherment=False,
-                key_agreement=False,
-                encipher_only=False,
-                decipher_only=False,
-            ),
-            critical=True,
-        )
-        .add_extension(
-            x509.SubjectKeyIdentifier.from_public_key(public_key),
-            critical=False,
-        )
-        .add_extension(
-            x509.AuthorityKeyIdentifier.from_issuer_public_key(public_key),
-            critical=False,
-        )
-    )
-    if nc_ext is not None:
-        builder = builder.add_extension(nc_ext, critical=True)
-    if cp_ext is not None:
-        builder = builder.add_extension(cp_ext, critical=False)
+        if nc_ext is not None:
+            builder = builder.add_extension(nc_ext, critical=True)
+        if cp_ext is not None:
+            builder = builder.add_extension(cp_ext, critical=False)
 
-    # A root signs its own certificate. Build the (uncommitted) CA object first
-    # so the backend can sign with it (software reads private_key_enc, HSM reads
-    # key_type/key_label); the certificate does not exist yet, hence the
-    # column-based key lookup in the backend.
-    ca = CertificateAuthority(
-        name=name,
-        common_name=subject_attrs.get("CN", name),
-        serial_number=format(serial, "x"),
-        private_key_enc=(key_ref if backend_name == "software" else b""),
-        key_backend=backend_name,
-        key_label=(label if backend_name != "software" else None),
-        parent_id=None,
-        is_root=True,
-        key_type=key_type,
-        key_size=key_size,
-        not_before=now,
-        not_after=not_after,
-        path_length=path_length,
-        created_by=created_by,
-        approval_status=approval_status,
-        approved_by=(created_by if approval_status == "approved" else None),
-        approved_at=(now if approval_status == "approved" else None),
-    )
-    ca.set_name_constraints(constraints)
-    ca.set_certificate_policies(policies)
-    cert_der = kb.sign_certificate(builder, ca, secret=passphrase)
-    ca.certificate_pem = x509.load_der_x509_certificate(cert_der).public_bytes(
-        serialization.Encoding.PEM).decode()
-    db.session.add(ca)
-    db.session.commit()
+        # A root signs its own certificate. Build the (uncommitted) CA object first
+        # so the backend can sign with it (software reads private_key_enc, HSM reads
+        # key_type/key_label); the certificate does not exist yet, hence the
+        # column-based key lookup in the backend.
+        ca = CertificateAuthority(
+            name=name,
+            common_name=subject_attrs.get("CN", name),
+            serial_number=format(serial, "x"),
+            private_key_enc=(key_ref if backend_name == "software" else b""),
+            key_backend=backend_name,
+            key_label=(label if backend_name != "software" else None),
+            parent_id=None,
+            is_root=True,
+            key_type=key_type,
+            key_size=key_size,
+            not_before=now,
+            not_after=not_after,
+            path_length=path_length,
+            created_by=created_by,
+            approval_status=approval_status,
+            approved_by=(created_by if approval_status == "approved" else None),
+            approved_at=(now if approval_status == "approved" else None),
+        )
+        ca.set_name_constraints(constraints)
+        ca.set_certificate_policies(policies)
+        cert_der = kb.sign_certificate(builder, ca, secret=passphrase)
+        ca.certificate_pem = x509.load_der_x509_certificate(cert_der).public_bytes(
+            serialization.Encoding.PEM).decode()
+        db.session.add(ca)
+        db.session.commit()
     publish_initial_crl(ca, passphrase)
     return ca
 
@@ -173,98 +235,99 @@ def create_intermediate_ca(name, parent_ca, subject_attrs, key_type, key_size,
     label = _key_label()
     public_key, key_ref = child_kb.generate_ca_key(
         key_type, key_size, label=label, secret=passphrase)
-    key_type, key_size = key_info(public_key)
+    with _kept_only_with_its_ca(child_kb, label):
+        key_type, key_size = key_info(public_key)
 
-    subject = build_subject(subject_attrs)
-    parent_cert = x509.load_pem_x509_certificate(parent_ca.certificate_pem.encode())
+        subject = build_subject(subject_attrs)
+        parent_cert = x509.load_pem_x509_certificate(parent_ca.certificate_pem.encode())
 
-    # PKI-6: honour the parent's pathLenConstraint so the issued intermediate
-    # actually chain-validates. pathLen<=0 forbids any sub-CA; otherwise the
-    # child's budget is at most parent-1 (clamp a larger / unlimited request).
-    if parent_ca.path_length is not None:
-        if parent_ca.path_length <= 0:
-            raise ValueError(
-                "The parent CA's path length is 0 — it cannot issue a sub-CA.")
-        allowed = parent_ca.path_length - 1
-        if path_length is None or path_length > allowed:
-            path_length = allowed
+        # PKI-6: honour the parent's pathLenConstraint so the issued intermediate
+        # actually chain-validates. pathLen<=0 forbids any sub-CA; otherwise the
+        # child's budget is at most parent-1 (clamp a larger / unlimited request).
+        if parent_ca.path_length is not None:
+            if parent_ca.path_length <= 0:
+                raise ValueError(
+                    "The parent CA's path length is 0 — it cannot issue a sub-CA.")
+            allowed = parent_ca.path_length - 1
+            if path_length is None or path_length > allowed:
+                path_length = allowed
 
-    now = datetime.now(timezone.utc)
-    # B4: bound to the CA maximum and never outlive the parent CA.
-    not_after = bounded_not_after(now, validity_days, parent_ca.not_after, is_ca=True, is_intermediate=True)
-    serial = x509.random_serial_number()
+        now = datetime.now(timezone.utc)
+        # B4: bound to the CA maximum and never outlive the parent CA.
+        not_after = bounded_not_after(now, validity_days, parent_ca.not_after, is_ca=True, is_intermediate=True)
+        serial = x509.random_serial_number()
 
-    builder = (
-        x509.CertificateBuilder()
-        .subject_name(subject)
-        .issuer_name(parent_cert.subject)
-        .public_key(public_key)
-        .serial_number(serial)
-        .not_valid_before(now)
-        .not_valid_after(not_after)
-        .add_extension(
-            x509.BasicConstraints(ca=True, path_length=path_length),
-            critical=True,
+        builder = (
+            x509.CertificateBuilder()
+            .subject_name(subject)
+            .issuer_name(parent_cert.subject)
+            .public_key(public_key)
+            .serial_number(serial)
+            .not_valid_before(now)
+            .not_valid_after(not_after)
+            .add_extension(
+                x509.BasicConstraints(ca=True, path_length=path_length),
+                critical=True,
+            )
+            .add_extension(
+                x509.KeyUsage(
+                    digital_signature=True,
+                    key_cert_sign=True,
+                    crl_sign=True,
+                    content_commitment=False,
+                    key_encipherment=False,
+                    data_encipherment=False,
+                    key_agreement=False,
+                    encipher_only=False,
+                    decipher_only=False,
+                ),
+                critical=True,
+            )
+            .add_extension(
+                x509.SubjectKeyIdentifier.from_public_key(public_key),
+                critical=False,
+            )
+            .add_extension(
+                x509.AuthorityKeyIdentifier.from_issuer_subject_key_identifier(
+                    parent_cert.extensions.get_extension_for_oid(
+                        ExtensionOID.SUBJECT_KEY_IDENTIFIER
+                    ).value
+                ),
+                critical=False,
+            )
         )
-        .add_extension(
-            x509.KeyUsage(
-                digital_signature=True,
-                key_cert_sign=True,
-                crl_sign=True,
-                content_commitment=False,
-                key_encipherment=False,
-                data_encipherment=False,
-                key_agreement=False,
-                encipher_only=False,
-                decipher_only=False,
-            ),
-            critical=True,
-        )
-        .add_extension(
-            x509.SubjectKeyIdentifier.from_public_key(public_key),
-            critical=False,
-        )
-        .add_extension(
-            x509.AuthorityKeyIdentifier.from_issuer_subject_key_identifier(
-                parent_cert.extensions.get_extension_for_oid(
-                    ExtensionOID.SUBJECT_KEY_IDENTIFIER
-                ).value
-            ),
-            critical=False,
-        )
-    )
-    if nc_ext is not None:
-        builder = builder.add_extension(nc_ext, critical=True)
-    if cp_ext is not None:
-        builder = builder.add_extension(cp_ext, critical=False)
+        if nc_ext is not None:
+            builder = builder.add_extension(nc_ext, critical=True)
+        if cp_ext is not None:
+            builder = builder.add_extension(cp_ext, critical=False)
 
-    ca = CertificateAuthority(
-        name=name,
-        common_name=subject_attrs.get("CN", name),
-        serial_number=format(serial, "x"),
-        private_key_enc=(key_ref if backend_name == "software" else b""),
-        key_backend=backend_name,
-        key_label=(label if backend_name != "software" else None),
-        parent_id=parent_ca.id,
-        is_root=False,
-        key_type=key_type,
-        key_size=key_size,
-        not_before=now,
-        not_after=not_after,
-        path_length=path_length,
-        created_by=created_by,
-        approval_status=approval_status,
-        approved_by=(created_by if approval_status == "approved" else None),
-        approved_at=(now if approval_status == "approved" else None),
-    )
-    ca.set_name_constraints(constraints)
-    ca.set_certificate_policies(policies)
-    cert_der = backend_for_ca(parent_ca).sign_certificate(
-        builder, parent_ca, secret=passphrase)
-    ca.certificate_pem = x509.load_der_x509_certificate(cert_der).public_bytes(
-        serialization.Encoding.PEM).decode()
-    db.session.add(ca)
-    db.session.commit()
+        ca = CertificateAuthority(
+            name=name,
+            common_name=subject_attrs.get("CN", name),
+            serial_number=format(serial, "x"),
+            private_key_enc=(key_ref if backend_name == "software" else b""),
+            key_backend=backend_name,
+            key_label=(label if backend_name != "software" else None),
+            parent_id=parent_ca.id,
+            is_root=False,
+            key_type=key_type,
+            key_size=key_size,
+            not_before=now,
+            not_after=not_after,
+            path_length=path_length,
+            created_by=created_by,
+            approval_status=approval_status,
+            approved_by=(created_by if approval_status == "approved" else None),
+            approved_at=(now if approval_status == "approved" else None),
+        )
+        ca.set_name_constraints(constraints)
+        ca.set_certificate_policies(policies)
+        cert_der = backend_for_ca(parent_ca).sign_certificate(
+            builder, parent_ca, secret=passphrase)
+        ca.certificate_pem = x509.load_der_x509_certificate(cert_der).public_bytes(
+            serialization.Encoding.PEM).decode()
+        db.session.add(ca)
+        db.session.commit()
     publish_initial_crl(ca, passphrase)
     return ca
 
@@ -844,7 +907,7 @@ def export_ca_key_pem(ca, passphrase):
     """Decrypt and return the CA's private key as unencrypted PKCS#8 PEM."""
     _refuse_if_not_exportable(
         ca, "This CA was imported without its private key; there is no key to export.")
-    key = decrypt_private_key(ca.private_key_enc, passphrase)
+    key = decrypt_ca_key(ca, passphrase)   # CaKeyNotDecrypted when it does not open
     return key.private_bytes(
         encoding=serialization.Encoding.PEM,
         format=serialization.PrivateFormat.PKCS8,
@@ -868,7 +931,7 @@ def export_ca_pkcs12(ca, passphrase, export_password):
         raise ValueError("An export password is required for PKCS#12.")
 
     cert = x509.load_pem_x509_certificate(ca.certificate_pem.encode())
-    key = decrypt_private_key(ca.private_key_enc, passphrase)
+    key = decrypt_ca_key(ca, passphrase)   # CaKeyNotDecrypted when it does not open
 
     chain_certs = []
     current = ca.parent

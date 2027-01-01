@@ -197,6 +197,11 @@ COMPONENT_RESPONSES = {
     "SigningFailure": ("The signature could not be made. When the private key of the CA that has to sign cannot be "
                        "decrypted with the running master passphrase, `error` says so and names that CA; any other "
                        "failure is unexpected and its detail is in the server log only.", "Error"),
+    # The exports of a stored private key. The texts of `error` are
+    # crypto_utils.CaKeyNotDecrypted and CertificateKeyNotDecrypted.
+    "KeyNotDecrypted": ("Nothing was exported: the stored private key cannot be decrypted with the running master "
+                        "passphrase. `error` says so and names the key; the owner of a certificate who is not an "
+                        "administrator is told to ask one.", "Error"),
     "HtmlRedirect": ("Browser-style redirect carrying a flash message — this endpoint has no JSON error body "
                      "(resource not found, no permission, or an invalid export password).", None),
     "PlainNotFound": ("Unknown CA (plain text; no JSON body on the public endpoints).", None, "text/html"),
@@ -332,8 +337,9 @@ _add(
 
     op("ca.approve:POST", tag="Certificate Authorities", role="admin", summary="Approve a pending CA",
        description="Dual control: a different admin than the creator (cool-down applies) approves a pending CA, "
-                   "which then publishes its initial CRL and may sign." + DUAL_CONTROL_NOTE,
-       responses={200: ("The approved CA.", "CertificateAuthorityDetail"), 403: "Forbidden", 404: "NotFound",
+                   "which then publishes its initial CRL and may sign. The approval stands when that first CRL "
+                   "cannot be generated; `warning` then says why." + DUAL_CONTROL_NOTE,
+       responses={200: ("The approved CA.", "CertificateAuthorityResult"), 403: "Forbidden", 404: "NotFound",
                   409: ("The CA is not awaiting approval.", "Error")}),
 
     op("ca.download:GET", tag="Certificate Authorities", role="admin", summary="Download the CA certificate or chain",
@@ -353,7 +359,7 @@ _add(
              secret_field("password", "pkcs12: export password (required, non-empty)."),
              int_field("via", "chain: alternate CA certificate id to build the chain through.")],
        responses={200: ("Key PEM or PKCS#12 bytes.", {"application/x-pem-file": PEM, "application/x-pkcs12": BINARY}),
-                  302: "HtmlRedirect"},
+                  302: "HtmlRedirect", 500: "KeyNotDecrypted"},
        key_material=True),
 
     op("ca.revoke:POST", tag="Certificate Authorities", role="admin", summary="Revoke a CA",
@@ -490,13 +496,15 @@ _add(
              int_field("via", "Alternate CA certificate id for `fullchain`/`chain`.")],
        responses={200: ("PKCS#12 or certificate bytes.", {"application/x-pkcs12": BINARY, "application/x-pem-file": PEM,
                                                             "application/x-x509-ca-cert": BINARY}),
-                  302: "HtmlRedirect", 400: "BadRequest", 404: ("Unknown alternate CA certificate (`via`).", "Error")},
+                  302: "HtmlRedirect", 400: "BadRequest", 404: ("Unknown alternate CA certificate (`via`).", "Error"),
+                  500: "KeyNotDecrypted"},
        key_material=True),
 
     op("certificates.download_key:POST", tag="Certificates", role="admin", summary="Download the escrowed private key (returns private-key material)",
        description="The unencrypted private key (PEM, PKCS#8) of a directly issued or renewed certificate. A "
                    "CSR-signed certificate has no escrowed key." + KEY_MATERIAL_NOTE,
-       responses={200: ("Private key PEM.", {"application/x-pem-file": PEM}), 302: "HtmlRedirect"},
+       responses={200: ("Private key PEM.", {"application/x-pem-file": PEM}), 302: "HtmlRedirect",
+                  500: "KeyNotDecrypted"},
        key_material=True),
 )
 

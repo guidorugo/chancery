@@ -449,6 +449,25 @@ def renew(cert_id):
     return redirect(url_for("certificates.detail", cert_id=new.id))
 
 
+def _key_not_exported(certificate, exc, what):
+    """The answer of the two exports of an escrowed key that does not decrypt
+    under the running passphrase (3.11.3): HTTP 500 for an API client, a
+    message on the certificate's page, one line in the log — where the bare
+    InvalidToken used to go up to the general 500 handler with a traceback.
+    The reason names the passphrase and a command, which is for the people who
+    run the server; the owner of a certificate who is not an administrator is
+    told whom to ask."""
+    logger.error("%s: %s", what, exc)
+    if current_user.is_admin:
+        message = f"{what}: {exc}."
+    else:
+        message = f"{what}: the server cannot read the private key of this certificate. Ask an administrator."
+    if wants_json():
+        return api_error(message, 500)
+    flash(message, "danger")
+    return redirect(url_for("certificates.detail", cert_id=certificate.id))
+
+
 @certificates_bp.route("/<int:cert_id>/download", methods=["GET", "POST"])
 @login_required
 def download(cert_id):
@@ -494,6 +513,8 @@ def download(cert_id):
         except ValueError as e:
             flash(str(e), "danger")
             return redirect(url_for("certificates.detail", cert_id=cert_id))
+        except crypto_utils.CertificateKeyNotDecrypted as e:
+            return _key_not_exported(certificate, e, "The PKCS#12 bundle was not exported")
     elif fmt in ("fullchain", "chain"):
         # leaf -> intermediates -> root (fullchain) or the issuing chain only
         # (chain); public material, GET is fine. F11: `via=<alt_id>` routes
@@ -551,9 +572,11 @@ def download_key(cert_id):
     db.session.commit()
 
     passphrase = current_app.config["MASTER_PASSPHRASE"]
-    from ..services.crypto_utils import decrypt_private_key
     from cryptography.hazmat.primitives import serialization
-    key = decrypt_private_key(certificate.private_key_enc, passphrase)
+    try:
+        key = crypto_utils.decrypt_certificate_key(certificate, passphrase)
+    except crypto_utils.CertificateKeyNotDecrypted as e:
+        return _key_not_exported(certificate, e, "The private key was not downloaded")
     key_pem = key.private_bytes(
         encoding=serialization.Encoding.PEM,
         format=serialization.PrivateFormat.PKCS8,

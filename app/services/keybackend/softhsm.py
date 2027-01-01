@@ -107,6 +107,7 @@ _throwaway_lock = threading.Lock()
 
 class Pkcs11Backend(KeyBackend):
     name = "softhsm"
+    keeps_keys_outside_the_row = True
 
     # -- helpers -------------------------------------------------------------
     def supports_key_type(self, key_type) -> bool:
@@ -464,7 +465,8 @@ class Pkcs11Backend(KeyBackend):
 
     def destroy_key(self, label):
         """Remove every token object carrying `label` — cleanup after a failed
-        migration (G13-1) so no orphaned private object stays in the token.
+        migration (G13-1), and of the key generated for a CA that was then not
+        created (3.11.3), so no orphaned private object stays in the token.
         Returns the number of objects destroyed."""
         from pkcs11 import Attribute
         with pkcs11_session.session_scope() as session:
