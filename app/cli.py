@@ -14,7 +14,7 @@ from flask.cli import AppGroup
 from .extensions import db
 from .models.audit_log import AuditLog
 from .models.ca import CertificateAuthority
-from .services.crypto_utils import decrypt_private_key
+from .services.crypto_utils import CaKeyNotDecrypted, decrypt_ca_key
 from .services.keybackend import get_backend, hsm_available
 from .services.ca_service import _key_label
 
@@ -101,7 +101,16 @@ def migrate_to_hsm(ca_id, dry_run, yes):
     secret = current_app.config["MASTER_PASSPHRASE"]
     migrated = 0
     for ca in cas:
-        key = decrypt_private_key(ca.private_key_enc, secret)
+        try:
+            key = decrypt_ca_key(ca, secret)
+        except CaKeyNotDecrypted as exc:
+            # Nothing has been done for this CA yet. The run ends here, like it
+            # does after a failed verification: moving keys cannot be undone,
+            # so it does not go on past something it did not expect (3.11.3 —
+            # until then this was pyca's InvalidToken and a traceback).
+            raise click.ClickException(
+                f"[{ca.id}] {ca.name} was not migrated: {exc}. Its key stays where it is "
+                f"({migrated} CA key(s) migrated before the failure).")
         label = _key_label()
         backend.import_ca_key(key, label=label, secret=secret)
         ca.key_backend = "softhsm"

@@ -44,6 +44,13 @@ class KeyBackend(ABC):
 
     name = "base"
 
+    #: Whether a CA key of this backend is an object of its own, outside the
+    #: CA's database row — a token object, which exists from the moment it is
+    #: generated and has to be removed (`destroy_key(label)`) when the CA it
+    #: was generated for is not stored after all. False for the software
+    #: backend: its encrypted key is a column of that row.
+    keeps_keys_outside_the_row = False
+
     # -- key lifecycle -------------------------------------------------------
     @abstractmethod
     def generate_ca_key(self, key_type: str, key_size: int, *, label: str, secret=None):
