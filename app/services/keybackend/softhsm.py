@@ -30,10 +30,33 @@ deterministic, so certificates and CRLs are byte-identical to the software
 backend, like RSA. The throwaway key is cached per algorithm for the process
 (G5-2), and both objects of a generated pair carry the SKI as CKA_ID.
 
-Post-quantum (F23, 3.9.0): SoftHSM implements no ML-DSA / ML-KEM mechanism, so
-a post-quantum CA key is refused here at generation, import and migration
-(`supports_key_type`). Issuing *for* a post-quantum subject key is unaffected:
-the TBS bytes are reused as pyca wrote them, whatever key they describe.
+Post-quantum (F23, 3.9.0): no SoftHSM release implements an ML-DSA / ML-KEM
+mechanism, so with a released module a post-quantum CA key is refused here at
+generation, import and migration (`supports_key_type`). Issuing *for* a
+post-quantum subject key is unaffected: the TBS bytes are reused as pyca wrote
+them, whatever key they describe.
+
+ML-DSA in the token — EXPERIMENTAL BRANCH `experimental/softhsm-ml-dsa`, written
+with an AI coding assistant; not part of any Chancery release. SoftHSM's
+unreleased `main` branch implements PKCS#11 3.2 ML-DSA; the image of this branch
+builds it from a pinned commit (see the Dockerfile). Where the token's mechanism
+list has CKM_ML_DSA_KEY_PAIR_GEN and CKM_ML_DSA (`ml_dsa_available` — the
+library version is 2.7 either way and says nothing), this backend
+
+  * generates a CKK_ML_DSA key pair in the token (CKA_PARAMETER_SET on the public
+    template selects ML-DSA-44 / -65 / -87; the private key is non-extractable),
+  * signs the TBS bytes with CKM_ML_DSA and no mechanism parameter: pure ML-DSA
+    over the message itself with an empty context, which is what RFC 9881 puts
+    into X.509 and what pyca's `sign(key, None)` does. The 2420 / 3309 /
+    4627-byte result is the signatureValue as it stands,
+  * uses a throwaway ML-DSA key of the same parameter set for the TBS, exactly
+    like the other algorithms.
+
+ML-DSA signing is hedged (randomised) in the token and in pyca alike, so there is
+no byte parity to assert; the tests compare the TBS bytes and verify the
+signature, as they do for ECDSA. Not possible, and refused with the reason:
+importing an existing ML-DSA key (`import_ca_key`, hence `keys migrate-to-hsm`)
+— C_CreateObject wants the expanded private key, pyca hands out the seed only.
 """
 import logging
 import threading
@@ -46,6 +69,8 @@ from cryptography.x509 import ocsp
 
 from asn1crypto import x509 as asn1_x509, crl as asn1_crl, ocsp as asn1_ocsp
 from asn1crypto import algos, core
+
+from flask import current_app
 
 from .base import KeyBackend, OcspResponseSpec
 from . import pkcs11_session
@@ -67,6 +92,13 @@ _ED = {
               "private": ed448.Ed448PrivateKey, "alg": "ed448"},
 }
 
+# Experimental branch: python-pkcs11's name (pkcs11.mechanisms.MLDSAParameterSet)
+# for each ML-DSA key type, and what each PKCS#11 module answered about ML-DSA
+# (module path -> bool). A module's mechanism list cannot change while a process
+# runs, so one question per process is enough; "could not ask" is never stored.
+_ML_DSA_PARAMETER_SET = {"ML-DSA-44": "ML_DSA_44", "ML-DSA-65": "ML_DSA_65", "ML-DSA-87": "ML_DSA_87"}
+_ml_dsa_seen = {}
+
 # G5-2: one throwaway key per algorithm per process (generating an RSA-2048
 # key for every signature was the dominant cost of the HSM path).
 _throwaway_cache = {}
@@ -79,20 +111,63 @@ class Pkcs11Backend(KeyBackend):
 
     # -- helpers -------------------------------------------------------------
     def supports_key_type(self, key_type) -> bool:
+        if pqc.hsm_capable(key_type):
+            return True
+        # Experimental branch: an ML-DSA key, when the module in use can hold one.
+        return pqc.is_signature(key_type) and self.ml_dsa_available()
+
+    def supports_key_import(self, key_type) -> bool:
+        # The token generates ML-DSA keys but cannot take an existing one.
         return pqc.hsm_capable(key_type)
 
     @staticmethod
-    def _refuse_unsupported(key_type):
-        if not pqc.hsm_capable(key_type):
+    def ml_dsa_available() -> bool:
+        """Whether the PKCS#11 module in use generates and signs with ML-DSA keys.
+
+        Asked of the token's mechanism list, once per process and module. The
+        library is not even loaded while the HSM backend is not configured
+        (no module file or no user PIN): the answer is then False, and a caller
+        without a token still gets its refusal before any session is opened.
+        """
+        import os
+        try:
+            cfg = current_app.config
+        except RuntimeError:
+            return False
+        module = cfg.get("PKCS11_MODULE")
+        if not module or not cfg.get("PKCS11_USER_PIN") or not os.path.exists(module):
+            return False
+        seen = _ml_dsa_seen.get(module)
+        if seen is None:
+            from pkcs11 import Mechanism
+            try:
+                wanted = {Mechanism.ML_DSA_KEY_PAIR_GEN, Mechanism.ML_DSA}
+                seen = wanted <= pkcs11_session.mechanisms()
+            except Exception:
+                # no token yet, an old python-pkcs11 without the names, ...: not an
+                # answer, so it is asked again next time
+                logger.debug("PKCS#11: could not read the mechanism list", exc_info=True)
+                return False
+            _ml_dsa_seen[module] = seen
+        return seen
+
+    def _refuse_unsupported(self, key_type):
+        if not self.supports_key_type(key_type):
             raise ValueError(pqc.HSM_REFUSAL.format(key_type=key_type))
 
     def _ca_key_info(self, ca):
-        """('RSA', None), ('EC', curve), ('ED25519', None) or ('ED448', None)
-        from the CA's key_type/key_size columns — not the certificate, which
-        does not yet exist while a root CA is being self-signed."""
+        """('RSA', None), ('EC', curve), ('ED25519', None), ('ED448', None) or
+        ('ML-DSA-65', None) from the CA's key_type/key_size columns — not the
+        certificate, which does not yet exist while a root CA is being self-signed."""
         if ca.key_type == "RSA":
             return "RSA", None
         if ca.key_type in _ED:
+            return ca.key_type, None
+        if pqc.is_signature(ca.key_type):
+            # Experimental branch. A CA whose ML-DSA key was created in the token
+            # and that now runs on a module without the mechanism (a release
+            # image) gets the reason here instead of a PKCS#11 error.
+            self._refuse_unsupported(ca.key_type)
             return ca.key_type, None
         if ca.key_type == "EC":
             # HSM-1: fail with a clear error (not a raw KeyError) for an EC curve
@@ -119,6 +194,8 @@ class Pkcs11Backend(KeyBackend):
                     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
                 elif key_type in _ED:
                     key = _ED[key_type]["private"].generate()
+                elif pqc.is_signature(key_type):
+                    key = pqc.generate(key_type)  # the same ML-DSA parameter set
                 else:
                     key = ec.generate_private_key(curve)
                 _throwaway_cache[cache_key] = key
@@ -174,6 +251,11 @@ class Pkcs11Backend(KeyBackend):
                 # Pure EdDSA over the raw message: the 64/114-byte result IS the
                 # signatureValue (no DER wrapping, no separate digest).
                 return priv.sign(tbs_bytes, mechanism=Mechanism.EDDSA)
+            if pqc.is_signature(key_type):
+                # Experimental branch. Pure ML-DSA over the message itself, empty
+                # context (no mechanism parameter), as RFC 9881 has it in X.509;
+                # the result is the signatureValue. Hedged, so never the same twice.
+                return priv.sign(tbs_bytes, mechanism=Mechanism.ML_DSA)
             # Raw ECDSA over the digest returns r||s; wrap it in the DER
             # Ecdsa-Sig-Value X.509 wants.
             digest = hashlib.new(hash_name, tbs_bytes).digest()
@@ -196,6 +278,10 @@ class Pkcs11Backend(KeyBackend):
         key_type, _ = self._ca_key_info(ca)
         if key_type in _ED:
             return _ED[key_type]["alg"]  # ed25519 / ed448: no parameters, no digest
+        if pqc.is_signature(key_type):
+            # asn1crypto has no name for id-ml-dsa-*; the dotted OID is accepted and,
+            # as RFC 9881 requires, encoded without parameters.
+            return pqc.ML_DSA[key_type]["oid"]
         return f"{self._hash_name(ca)}_{'rsa' if key_type == 'RSA' else 'ecdsa'}"
 
     @staticmethod
@@ -295,6 +381,27 @@ class Pkcs11Backend(KeyBackend):
                 except Exception:
                     raw = point
                 public_key = _ED[key_type]["public"].from_public_bytes(raw)
+            elif pqc.is_signature(key_type):
+                # Experimental branch (reached only when the module has ML-DSA):
+                # CKA_PARAMETER_SET on the public template chooses the parameter
+                # set; CKA_VALUE of the public object is the raw public key.
+                from pkcs11.mechanisms import MLDSAParameterSet
+                pub, _priv = session.generate_keypair(
+                    KeyType.ML_DSA, store=True, label=label,
+                    id=label.encode()[:32],
+                    private_template={
+                        Attribute.TOKEN: True, Attribute.PRIVATE: True,
+                        Attribute.SENSITIVE: True, Attribute.EXTRACTABLE: False,
+                        Attribute.SIGN: True,
+                    },
+                    public_template={
+                        Attribute.TOKEN: True, Attribute.VERIFY: True,
+                        Attribute.PARAMETER_SET: getattr(
+                            MLDSAParameterSet, _ML_DSA_PARAMETER_SET[key_type]),
+                    },
+                )
+                public_key = pqc.ML_DSA[key_type]["public"].from_public_bytes(
+                    bytes(pub[Attribute.VALUE]))
             else:
                 raise ValueError(f"Unsupported key type: {key_type}")
 
@@ -316,7 +423,12 @@ class Pkcs11Backend(KeyBackend):
 
         pq_name = pqc.name_of(private_key)
         if pq_name is not None:
+            # No module takes ML-KEM, and one without ML-DSA takes no ML-DSA key ...
             self._refuse_unsupported(pq_name)
+            # ... and the one that has ML-DSA still cannot take an EXISTING key:
+            # C_CreateObject wants the expanded private key (CKA_VALUE) and answers
+            # CKR_TEMPLATE_INCOMPLETE for the seed alone, which is all pyca gives.
+            raise ValueError(pqc.HSM_IMPORT_REFUSAL.format(key_type=pq_name))
         if isinstance(private_key, (ed25519.Ed25519PrivateKey, ed448.Ed448PrivateKey)):
             from pkcs11 import KeyType, ObjectClass
             key_type = "ED25519" if isinstance(private_key, ed25519.Ed25519PrivateKey) else "ED448"
@@ -381,8 +493,8 @@ class Pkcs11Backend(KeyBackend):
         key_type, _ = self._ca_key_info(ca)
         public_key = self.load_public_key(ca)
         nonce = os.urandom(32)
-        signature = self._hsm_sign(nonce, ca)  # signs digest(nonce) in the token (raw nonce for EdDSA)
-        if key_type in _ED:
+        signature = self._hsm_sign(nonce, ca)  # signs digest(nonce) in the token (raw nonce for EdDSA / ML-DSA)
+        if key_type in _ED or pqc.is_signature(key_type):
             public_key.verify(signature, nonce)
             return
         digest = HASH_ALGORITHMS[self._hash_name(ca)]()

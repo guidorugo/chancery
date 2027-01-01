@@ -55,13 +55,28 @@ DEPRECATION_TEXT = (
 )
 
 # The CA form's warning. An HSM-held CA key can therefore only be classical.
+# (Experimental branch: shown when the PKCS#11 module in use has no ML-DSA
+# mechanism, which is every SoftHSM release; the wording names the module, not
+# the image, because this branch's image has a module that can.)
 HSM_PQ_TEXT = (
-    "An ML-DSA key cannot be kept in the HSM. The SoftHSM release in the image has no ML-DSA "
-    "mechanism, so this CA's private key is a software key: stored in the database, encrypted "
-    "under the master passphrase, and exportable. Keys the HSM can hold are RSA, EC and "
-    "Ed25519 / Ed448 — of those, P-256 and Ed25519 are deprecated."
+    "An ML-DSA key cannot be kept in the HSM. The PKCS#11 module in use has no ML-DSA "
+    "mechanism (no SoftHSM release has one), so this CA's private key is a software key: stored "
+    "in the database, encrypted under the master passphrase, and exportable. Keys the HSM can "
+    "hold are RSA, EC and Ed25519 / Ed448 — of those, P-256 and Ed25519 are deprecated."
 )
 HSM_PQ_SHORT = "An ML-DSA key cannot be kept in the HSM"
+
+# Experimental branch `experimental/softhsm-ml-dsa`: what the CA form says instead
+# when the module CAN hold an ML-DSA key, and the reason a software ML-DSA key
+# stays where it is.
+HSM_PQ_CAPABLE_TEXT = (
+    "Experimental: the HSM module of this server can hold an ML-DSA key (an unreleased SoftHSM "
+    "build). To keep this CA's key there, choose HSM under Key Protection now — the key is then "
+    "generated inside the token and cannot be exported, and an ML-DSA key created as a software "
+    "key cannot be moved into the token later. An image with a released SoftHSM cannot sign "
+    "with a key created this way."
+)
+HSM_PQ_IMPORT_SHORT = "An existing ML-DSA key cannot be moved into the HSM"
 
 
 def deprecated_name(key_type, key_size=None):
@@ -94,9 +109,11 @@ def form_table():
     return table
 
 
-def hsm_notice(key_type):
-    """None, or the reason a key of this type is not in the HSM (a software
-    post-quantum signature key: the token has no mechanism for it)."""
-    if pqc.is_signature(key_type) and not pqc.hsm_capable(key_type):
-        return HSM_PQ_SHORT
-    return None
+def hsm_notice(key_type, hsm_holds=False):
+    """None, or the reason a SOFTWARE key of this type is not in the HSM: the
+    token has no mechanism for a post-quantum signature key — or, experimental
+    branch, with `hsm_holds` (the module in use can hold one, see
+    `keybackend.hsm_holds`), an existing key cannot be moved into it."""
+    if not pqc.is_signature(key_type):
+        return None
+    return HSM_PQ_IMPORT_SHORT if hsm_holds else HSM_PQ_SHORT

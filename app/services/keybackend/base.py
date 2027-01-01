@@ -62,8 +62,15 @@ class KeyBackend(ABC):
     def supports_key_type(self, key_type) -> bool:
         """Whether this backend can hold a CA key of `key_type`. The software
         backend holds every type the application offers; the PKCS#11 backend
-        cannot hold the post-quantum ones (F23)."""
+        holds a post-quantum one only when its module has the mechanisms (F23;
+        experimental branch: ML-DSA with an unreleased SoftHSM build)."""
         return True
+
+    def supports_key_import(self, key_type) -> bool:
+        """Whether an EXISTING private key of `key_type` can be moved into this
+        backend (`flask keys migrate-to-hsm`). The same as `supports_key_type`
+        except where a backend can generate a key it cannot import."""
+        return self.supports_key_type(key_type)
 
     @abstractmethod
     def import_ca_key(self, private_key, *, label: str, secret=None):

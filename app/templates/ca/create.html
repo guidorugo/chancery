@@ -88,7 +88,12 @@
                                 {# Full width, under both selects: the notices are sentences, not field hints. #}
                                 <div class="col-12">
                                     {{ key_deprecation_note() }}
+                                    {# Experimental branch (ML-DSA in the token): one of the two, by what this server's HSM module can do. #}
+                                    {% if hsm_holds('ML-DSA-65') %}
+                                    <div class="alert alert-info py-2 px-3 mb-3 small" id="pq_hsm_capable_note" role="note" hidden><i class="bi bi-info-circle-fill me-1" aria-hidden="true"></i>{{ key_hsm_pq_capable_text }}</div>
+                                    {% else %}
                                     <div class="alert alert-warning py-2 px-3 mb-3 small" id="pq_hsm_note" role="note" hidden><i class="bi bi-exclamation-triangle-fill me-1" aria-hidden="true"></i>{{ key_hsm_pq_text }}</div>
+                                    {% endif %}
                                 </div>
                             </div>
                             <div class="row">
@@ -144,7 +149,7 @@
                                             <option value="software" selected>Software (encrypted at rest, exportable)</option>
                                             <option value="softhsm">HSM &mdash; SoftHSM / PKCS#11 (non-exportable)</option>
                                         </select>
-                                        <div class="form-text" id="hsm_pq_hint" hidden>The HSM is not available for the selected key type: an ML-DSA key cannot be kept in the token.</div>
+                                        {% if not hsm_holds('ML-DSA-65') %}<div class="form-text" id="hsm_pq_hint" hidden>The HSM is not available for the selected key type: an ML-DSA key cannot be kept in the token.</div>{% endif %}
                                     </div>
                                 </div>
                             </div>
@@ -400,10 +405,12 @@ function updateKeySizes() {
     if (edNote) edNote.hidden = !(keyType === 'ED25519' || keyType === 'ED448');
     var pqNote = document.getElementById('pq_note');
     if (pqNote) pqNote.hidden = keyType.indexOf('ML-DSA-') !== 0;
-    // SoftHSM cannot hold a post-quantum key: the HSM choice is unavailable for one.
+    // A released SoftHSM cannot hold a post-quantum key: the HSM choice is unavailable for one.
+    // Experimental branch: unless this server's module has ML-DSA (asked of the token).
+    var hsmHoldsMlDsa = {{ hsm_holds('ML-DSA-65')|tojson }};
     var backend = document.getElementById('key_backend');
     if (backend) {
-        var pq = keyType.indexOf('ML-') === 0;
+        var pq = keyType.indexOf('ML-') === 0 && !hsmHoldsMlDsa;
         var hsm = backend.querySelector('option[value="softhsm"]');
         if (hsm) hsm.disabled = pq;
         if (pq && backend.value === 'softhsm') backend.value = 'software';
@@ -411,7 +418,7 @@ function updateKeySizes() {
         if (hsmHint) hsmHint.hidden = !pq;
     }
     // 3.10.0: say it where the key type is chosen, not only by greying the option out.
-    var pqHsmNote = document.getElementById('pq_hsm_note');
+    var pqHsmNote = document.getElementById('pq_hsm_note') || document.getElementById('pq_hsm_capable_note');
     if (pqHsmNote) pqHsmNote.hidden = keyType.indexOf('ML-DSA-') !== 0;
     updateKeyAlgorithmNote();
 }

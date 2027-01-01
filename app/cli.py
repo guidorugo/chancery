@@ -68,16 +68,29 @@ def migrate_to_hsm(ca_id, dry_run, yes):
         q = q.filter(CertificateAuthority.id == ca_id)
     cas = q.all()
     backend = get_backend("softhsm")
-    # F23: the token cannot hold a post-quantum key. Naming such a CA is an
+    # F23: the token takes no existing post-quantum key. Naming such a CA is an
     # error; a bulk run leaves it on the software backend and says so.
-    unsupported = [ca for ca in cas if not backend.supports_key_type(ca.key_type)]
+    # Experimental branch: a module with ML-DSA can GENERATE such a key in the
+    # token but still cannot import one, so the migration stays refused either
+    # way — only the reason differs.
+    unsupported = [ca for ca in cas if not backend.supports_key_import(ca.key_type)]
     if unsupported and ca_id is not None:
         ca = unsupported[0]
+        if backend.supports_key_type(ca.key_type):
+            raise click.ClickException(
+                f"[{ca.id}] {ca.name} has an {ca.key_type} key, and an existing {ca.key_type} key "
+                "cannot be moved into the HSM token (the token needs the expanded private key, the "
+                "cryptography library keeps only the seed); it stays on the software backend. A new "
+                "CA can be created with its key in the token.")
         raise click.ClickException(
             f"[{ca.id}] {ca.name} has an {ca.key_type} key, which the HSM token cannot hold "
-            "(SoftHSM implements no ML-DSA mechanism); it stays on the software backend.")
+            "(the PKCS#11 module in use has no ML-DSA mechanism); it stays on the software backend.")
     for ca in unsupported:
-        click.echo(f"Skipping [{ca.id}] {ca.name}: an {ca.key_type} key cannot be held in the HSM token.")
+        if backend.supports_key_type(ca.key_type):
+            click.echo(f"Skipping [{ca.id}] {ca.name}: an existing {ca.key_type} key cannot be moved "
+                       "into the HSM token.")
+        else:
+            click.echo(f"Skipping [{ca.id}] {ca.name}: an {ca.key_type} key cannot be held in the HSM token.")
     cas = [ca for ca in cas if ca not in unsupported]
     if not cas:
         click.echo("No software-keyed CAs to migrate.")

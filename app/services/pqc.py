@@ -17,9 +17,15 @@ Two NIST families, as pyca/cryptography (51 in the lockfile) implements them:
 
 Limits that come from the libraries, not from policy:
 
-- SoftHSM implements neither family, so a post-quantum CA key lives on the
-  software backend only (`hsm_capable`). An HSM-held RSA/EC/EdDSA CA can still
-  *issue* for a post-quantum subject key.
+- No SoftHSM *release* implements either family (2.7.0 is the newest), so with
+  a released module a post-quantum CA key lives on the software backend only.
+  EXPERIMENTAL BRANCH `experimental/softhsm-ml-dsa`: the image of this branch
+  builds SoftHSM from an unreleased upstream commit that has ML-DSA, and the
+  PKCS#11 backend then generates and uses ML-DSA CA keys in the token. Which
+  of the two applies is asked of the token (`Pkcs11Backend.supports_key_type`),
+  never assumed. An existing ML-DSA key still cannot be moved into the token
+  (`HSM_IMPORT_REFUSAL`). An HSM-held CA of any type can *issue* for a
+  post-quantum subject key.
 - pyca cannot write these keys into PKCS#12; the key and the certificate are
   exported as PEM instead (`pkcs12_capable`).
 - pyca reads the *seed* form of a private key (RFC 9881 §6 / RFC 9935 §6, the
@@ -69,8 +75,14 @@ KEY_SIZES = {name: spec["key_size"] for name, spec in _SPECS.items()}
 KEM_REFUSAL = ("{key_type} is a key-encapsulation key and cannot sign, so it is only available for "
                "a certificate the CA creates directly — not for a CA, and not for a certificate "
                "request (a request is signed with its own key).")
-HSM_REFUSAL = ("{key_type} keys cannot be held in the HSM token (SoftHSM implements no ML-DSA / "
-               "ML-KEM mechanism); use the software key backend for this CA.")
+HSM_REFUSAL = ("{key_type} keys cannot be held in the HSM token (the PKCS#11 module in use has no "
+               "mechanism for them: no SoftHSM release up to 2.7.0 implements ML-DSA / ML-KEM); use "
+               "the software key backend for this CA.")
+# Experimental branch: the module can hold an ML-DSA key, but only one it generated itself.
+HSM_IMPORT_REFUSAL = ("An existing {key_type} key cannot be moved into the HSM token: the token needs "
+                      "the expanded private key and the cryptography library keeps only the seed. "
+                      "The key stays on the software backend; a new CA can be created with its "
+                      "{key_type} key in the token.")
 PKCS12_REFUSAL = ("PKCS#12 export is not available for {key_type} keys (the cryptography library "
                   "cannot write them into a PKCS#12 bundle); download the certificate and the "
                   "private key as PEM instead.")
@@ -103,7 +115,10 @@ def name_of(key):
 
 
 def hsm_capable(key_type):
-    """False for the algorithms the PKCS#11 backend cannot hold."""
+    """True for the key types every supported PKCS#11 module holds (the classical
+    ones). False for the post-quantum types: ML-KEM never (it cannot sign, so it is
+    never a CA key), ML-DSA only when the module in use has the mechanisms — that
+    is a property of the token, see `Pkcs11Backend.supports_key_type`."""
     return not is_pq(key_type)
 
 
