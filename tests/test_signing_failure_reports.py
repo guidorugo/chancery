@@ -487,4 +487,6 @@ class TestTheOtherReports:
         assert f"CA {ids[1]} (Rotate Good): new responder, valid until " in result.output
         assert "Rotated 1 responder(s)." in result.output
         assert "Traceback" not in result.output
-        assert result.exit_code == 0   # unchanged: the command reports and goes on
+        # the command reports and goes on; since 3.11.2 it then ends with 1
+        # (tests/test_signing_failure_answers.py has the audit row and the rest)
+        assert result.exit_code == 1

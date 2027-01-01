@@ -330,6 +330,12 @@ def create():
                 return _err(str(e))
             except IntegrityError:
                 return _conflict("creation")
+            except crypto_utils.CaKeyNotDecrypted as e:
+                # The parent's key (a new CA's own key was stored a moment ago): a
+                # known state with a way out, so the answer names it and the log
+                # gets one line; the traceback is for the unexpected, below (3.11.2).
+                logger.error("CA not created: %s", e)
+                return _err(f"The CA was not created: {e}.", 500)
             except Exception:
                 logger.exception("Error creating CA")
                 return _err("An unexpected error occurred while creating the CA.", 500)
@@ -398,6 +404,14 @@ def rotate_ocsp_responder(ca_id):
             return api_error(str(e), 400)
         flash(str(e), "danger")
         return redirect(url_for("ca.detail", ca_id=ca.id))
+    except crypto_utils.CaKeyNotDecrypted as e:
+        db.session.rollback()
+        logger.error("OCSP responder for CA %s not rotated: %s", ca_id, e)
+        message = f"The OCSP responder was not rotated: {e}."
+        if wants_json():
+            return api_error(message, 500)
+        flash(message, "danger")
+        return redirect(url_for("ca.detail", ca_id=ca_id))
     except Exception:
         db.session.rollback()
         logger.exception("OCSP responder rotation failed")
@@ -763,6 +777,11 @@ def reissue(ca_id):
     except ValueError as e:
         db.session.rollback()
         return _alt_error(ca, str(e))
+    except crypto_utils.CaKeyNotDecrypted as e:
+        # The key that signs the new certificate: the parent's, or a root's own.
+        db.session.rollback()
+        logger.error("Certificate of CA %s not re-issued: %s", ca_id, e)
+        return _alt_error(ca, f"The CA certificate was not re-issued: {e}.", 500)
     except Exception:
         db.session.rollback()
         logger.exception("Error re-issuing CA certificate")
@@ -793,9 +812,11 @@ def _crl_refresh_warning_ca(ca):
     try:
         crl_service.refresh_crl(ca, current_app.config["MASTER_PASSPHRASE"])
         return None
-    except Exception:
-        logger.exception("CRL refresh after re-issue failed")
-        return "The CA certificate was re-issued but the CRL could not be regenerated; run Generate CRL."
+    except Exception as exc:
+        # The CA's own key signs its CRL, whoever signed the new certificate.
+        crypto_utils.log_failure(logger, "CRL refresh after re-issue failed", exc=exc)
+        return ("The CA certificate was re-issued but the CRL could not be regenerated: "
+                f"{crypto_utils.failure_reason(exc)}. Run Generate CRL.")
 
 
 @ca_bp.route("/<int:ca_id>/cross-sign", methods=["POST"])
@@ -828,6 +849,10 @@ def cross_sign(ca_id):
     except ValueError as e:
         db.session.rollback()
         return _alt_error(ca, str(e))
+    except crypto_utils.CaKeyNotDecrypted as e:
+        db.session.rollback()
+        logger.error("CA %s not cross-signed: %s", ca_id, e)
+        return _alt_error(ca, f"The CA was not cross-signed: {e}.", 500)
     except Exception:
         db.session.rollback()
         logger.exception("Error cross-signing CA")
