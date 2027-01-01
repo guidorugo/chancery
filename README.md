@@ -546,6 +546,10 @@ assistant (Claude Code). Not part of any release; no image of it is published.*
   - SoftHSM 2.7.0 cannot list a token that holds ML-DSA objects: a search
     without a filter stops with `CKR_ATTRIBUTE_VALUE_INVALID`. Chancery always
     searches by label and is not affected; a tool that lists every object is.
+    The script under *Key pairs left in the token by 3.11.2 or older* above is
+    such a tool — it searches without a filter — so under a release image it
+    is expected to stop the same way for such a token (not tried there); on
+    this branch's image it lists the token, ML-DSA key pairs included.
   - Back on this branch's image everything signs again.
 - **The token directory is the only copy of the key**, as for every HSM-held
   key: back up `data/softhsm/` together with the database.

@@ -692,3 +692,30 @@ def test_the_rest_of_the_token_is_unaffected_when_the_module_loses_ml_dsa(app, d
             leaf.verify_directly_issued_by(_x(classic))
         x509.load_pem_x509_certificate(_leaf(pq, "back.example").certificate_pem.encode()) \
             .verify_directly_issued_by(_x(pq))
+
+
+# --- release 3.11.3 on this branch: a key generated for a CA that was then not created
+
+@pytest.mark.parametrize("key_type", PQ_NAMES)
+def test_no_ml_dsa_key_pair_stays_in_the_token_for_a_ca_that_was_not_created(app, db, ml_dsa_token, key_type):
+    """Release 3.11.3 removes the key pair of a CA that was then not created
+    (tests/test_softhsm.py has the classical key types). An ML-DSA pair is removed
+    the same way: both of its objects carry the label the clean-up searches for."""
+    def objects_in_token():
+        with pkcs11_session.session_scope() as session:
+            return len(list(session.get_objects({})))
+
+    with app.app_context():
+        parent = ca_service.create_root_ca(
+            name=f"PQ No Sub-CAs {key_type}", subject_attrs={"CN": "PQ No Sub-CAs"}, key_type=key_type,
+            key_size=0, validity_days=3650, passphrase=PASSPHRASE, backend="softhsm", path_length=0)
+        before = objects_in_token()
+        # the parent's path length is checked after the child's key pair exists
+        with pytest.raises(ValueError, match="path length is 0"):
+            ca_service.create_intermediate_ca(
+                f"PQ Refused {key_type}", parent, {"CN": "PQ Refused"}, key_type, 0, 365, PASSPHRASE,
+                backend="softhsm")
+        assert objects_in_token() == before
+        assert ca_service.CertificateAuthority.query.filter_by(name=f"PQ Refused {key_type}").count() == 0
+        # the parent's own key pair is untouched: it still signs
+        crl_service.generate_crl(parent, PASSPHRASE)
