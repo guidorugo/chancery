@@ -5,6 +5,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 from cryptography import x509
+from cryptography.fernet import InvalidToken
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.x509 import ocsp
 from cryptography.x509.oid import ExtendedKeyUsageOID, ExtensionOID
@@ -247,7 +248,11 @@ def _responder_key(ca, passphrase):
             entry = _responder_key_cache.get(ca.id)
             if entry and entry[0] == fingerprint and entry[2] > time.monotonic():
                 return entry[1]
-    key = crypto_utils.decrypt_private_key(ca.ocsp_responder_key_enc, passphrase)
+    try:
+        key = crypto_utils.decrypt_private_key(ca.ocsp_responder_key_enc, passphrase)
+    except InvalidToken:
+        # pyca's InvalidToken has no text; this one names the CA and the way out.
+        raise crypto_utils.ResponderKeyNotDecrypted(ca.id) from None
     if ttl > 0:
         with _responder_key_lock:
             _responder_key_cache[ca.id] = (fingerprint, key, time.monotonic() + ttl)
@@ -270,9 +275,13 @@ def _delegated_responder(ca, passphrase):
                                      details={"trigger": "lazy", **responder_status(ca)}, actor="system")
             db.session.commit()
         return responder_certificate(ca), _responder_key(ca, passphrase)
-    except Exception:
+    except Exception as exc:
         db.session.rollback()
-        logger.exception("Delegated OCSP responder unavailable for CA %s; answering with the CA key", ca.id)
+        # This runs for every OCSP request about the CA: a key that does not
+        # decrypt (the CA's when a responder is due, or the responder's own) is
+        # one line here, not a traceback a request (3.11.2).
+        crypto_utils.log_failure(logger, "Delegated OCSP responder unavailable for CA %s; answering with the CA key",
+                                 ca.id, exc=exc)
         return None
 
 

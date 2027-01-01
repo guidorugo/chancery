@@ -141,7 +141,7 @@ EVENT_CATALOG = {
         ("ca_expiring", "CA expiring soon (daily, once per CA)"),
         ("ca_expired", "CA expired (daily, once per CA)"),
         ("ocsp_responder_rotated", "OCSP responder certificate rotated"),
-        ("ocsp_responder_failed", "OCSP responder rotation failed"),
+        ("ocsp_responder_failed", "OCSP responder rotation failed (scheduler or CLI)"),
         ("scheduler_error", "Scheduler job error (on change)"),
     ],
 }

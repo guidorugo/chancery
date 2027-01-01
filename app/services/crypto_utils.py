@@ -180,36 +180,66 @@ def decrypt_private_key(encrypted_data: bytes, passphrase: str):
     return serialization.load_pem_private_key(key_pem, password=None)
 
 
-class CaKeyNotDecrypted(InvalidToken):
-    """A CA's stored private key did not open under the passphrase in use.
+class StoredKeyNotDecrypted(InvalidToken):
+    """A stored key did not open under the passphrase in use — a known state
+    of a deployment (a key left under an earlier passphrase), not an accident.
 
     pyca's InvalidToken carries no text — `str()` of it is empty — so every
     audit detail, warning and log line built from the exception said nothing
-    about the cause (until 3.11.0). The software key backend raises this one
-    instead: it names the CA and the command that lists such keys, and it is
-    still an InvalidToken for whoever catches that."""
+    about the cause (until 3.11.0). The subclasses say which key and what to
+    do about it, and they are still an InvalidToken for whoever catches that."""
+
+    def __init__(self, ca_id, text):
+        self.ca_id = ca_id
+        super().__init__(text)
+
+
+class CaKeyNotDecrypted(StoredKeyNotDecrypted):
+    """A CA's stored private key did not open. Raised by the software key
+    backend, the one place that loads a CA key to sign with it."""
 
     def __init__(self, ca_id=None):
-        self.ca_id = ca_id
         which = f"CA {ca_id}" if ca_id is not None else "this CA"
-        super().__init__(
+        super().__init__(ca_id, (
             f"the private key of {which} could not be decrypted with the running MASTER_PASSPHRASE "
-            "(`flask keys check-passphrase --all` lists every stored key it does not open)")
+            "(`flask keys check-passphrase --all` lists every stored key it does not open)"))
+
+
+class ResponderKeyNotDecrypted(StoredKeyNotDecrypted):
+    """The key of a CA's delegated OCSP responder did not open (3.11.2). The CA
+    key may be fine — OCSP then answers with it — and a forced rotation, which
+    issues a responder with a new key, ends the state."""
+
+    def __init__(self, ca_id=None):
+        which = f"CA {ca_id}" if ca_id is not None else "this CA"
+        option = f" --ca-id {ca_id}" if ca_id is not None else ""
+        super().__init__(ca_id, (
+            f"the OCSP responder key of {which} could not be decrypted with the running MASTER_PASSPHRASE "
+            f"(`flask ocsp rotate-responders{option} --force` issues a new responder)"))
 
 
 def failure_reason(exc) -> str:
     """Why something failed, as one line that is never empty — for an audit
     detail, a log line or a message shown to an administrator.
 
-    An exception that explains itself (CaKeyNotDecrypted) is quoted as it is.
-    Anything else gets its class in front: many exceptions carry no text at
-    all (pyca's InvalidToken, python-pkcs11's NoSuchKey) and some only a
+    An exception that explains itself (StoredKeyNotDecrypted) is quoted as it
+    is. Anything else gets its class in front: many exceptions carry no text
+    at all (pyca's InvalidToken, python-pkcs11's NoSuchKey) and some only a
     fragment (KeyError), so `str(exc)` alone left reports empty."""
-    if isinstance(exc, CaKeyNotDecrypted):
+    if isinstance(exc, StoredKeyNotDecrypted):
         text = str(exc)
     else:
         text = f"{type(exc).__name__}: {exc}"
     return " ".join(text.split()).rstrip(": ")
+
+
+def log_failure(logger, message, *args, exc):
+    """Log a failure by the rule for reports: `message: reason` at ERROR, as
+    one line when the cause is a stored key that does not open — a known
+    state, and the reason says what to do — and with the traceback for
+    anything else, because that is unexpected."""
+    logger.error(message + ": %s", *args, failure_reason(exc),
+                 exc_info=None if isinstance(exc, StoredKeyNotDecrypted) else exc)
 
 
 def decrypt_payload(encrypted_data: bytes, passphrase: str) -> bytes:

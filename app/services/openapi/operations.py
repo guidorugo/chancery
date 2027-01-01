@@ -191,6 +191,11 @@ COMPONENT_RESPONSES = {
     "NotFound": ("No such resource.", "Error"),
     "Conflict": ("The resource is not in a state that allows this action.", "Error"),
     "ServerError": ("Unexpected failure; the detail is in the server log only.", "Error"),
+    # The operations that need a CA's signature. The text of `error` for a key
+    # that does not decrypt is crypto_utils.CaKeyNotDecrypted.
+    "SigningFailure": ("The signature could not be made. When the private key of the CA that has to sign cannot be "
+                       "decrypted with the running master passphrase, `error` says so and names that CA; any other "
+                       "failure is unexpected and its detail is in the server log only.", "Error"),
     "HtmlRedirect": ("Browser-style redirect carrying a flash message — this endpoint has no JSON error body "
                      "(resource not found, no permission, or an invalid export password).", None),
     "PlainNotFound": ("Unknown CA (plain text; no JSON body on the public endpoints).", None, "text/html"),
@@ -302,7 +307,7 @@ _add(
              file_field("p12_file", "upload/pkcs12: the .p12/.pfx bundle."),
              secret_field("p12_password", "upload/pkcs12: bundle password.")],
        responses={201: ("The new CA.", "CertificateAuthorityDetail"), 400: "BadRequest",
-                  409: ("A CA with this name or serial was created concurrently.", "Error"), 500: "ServerError"}),
+                  409: ("A CA with this name or serial was created concurrently.", "Error"), 500: "SigningFailure"}),
 
     op("ca.detect_parent:POST", tag="Certificate Authorities", role="admin", summary="Detect the parent of a certificate",
        description="Helper of the import form: tells whether a PEM is self-signed and which known CA issued it.",
@@ -317,7 +322,7 @@ _add(
        description="Issues a new delegated OCSP responder certificate now (F7). Refused for an expired CA or "
                    "while `OCSP_DELEGATED_RESPONDER` is off.",
        responses={200: ("The new responder status.", "OcspResponderRotated"), 400: "BadRequest", 404: "NotFound",
-                  500: "ServerError"}),
+                  500: "SigningFailure"}),
 
     op("ca.set_profiles:POST", tag="Certificate Authorities", role="admin", summary="Set the CA's profile allow-list",
        description="Restrict issuance from this CA to a set of profiles, or lift the restriction.",
@@ -360,10 +365,7 @@ _add(
     op("ca.generate_crl:POST", tag="Certificate Authorities", role="admin", summary="Generate a new CRL",
        description="Signs a fresh CRL now (the scheduler does this automatically before `nextUpdate`).",
        responses={200: ("The CA with the new `crl_number`.", "CertificateAuthorityDetail"), 400: "BadRequest",
-                  404: "NotFound",
-                  500: ("The CA could not sign. When its private key cannot be decrypted with the running master "
-                        "passphrase, `error` says so; any other failure is unexpected and its detail is in the "
-                        "server log only.", "Error")}),
+                  404: "NotFound", 500: "SigningFailure"}),
 
     op("ca.reissue:POST", tag="Certificate Authorities", role="admin", summary="Re-issue the CA certificate for the same key",
        description="New serial and validity, identical subject, key and extensions, so every certificate the CA "
@@ -374,7 +376,7 @@ _add(
        responses={201: ("The CA with the promoted certificate, or the pending alternate under dual control.",
                         {"oneOf": [{"$ref": "#/components/schemas/CertificateAuthorityResult"},
                                    {"$ref": "#/components/schemas/CaCertificate"}]}),
-                  400: "BadRequest", 404: "NotFound", 500: "ServerError"}),
+                  400: "BadRequest", 404: "NotFound", 500: "SigningFailure"}),
 
     op("ca.cross_sign:POST", tag="Certificate Authorities", role="admin", summary="Cross-sign the CA with another CA",
        description="A cross-certificate for this CA's key issued by `issuer_ca_id`, so relying parties that trust "
@@ -383,7 +385,7 @@ _add(
        body=[int_field("issuer_ca_id", "The issuing CA (approved, unrevoked, with a signing key).", required=True),
              int_field("validity_days", "Validity (blank = the issuer's remaining validity).", minimum=1)],
        responses={201: ("The cross-certificate (pending under dual control).", "CaCertificate"),
-                  400: "BadRequest", 404: "NotFound", 500: "ServerError"}),
+                  400: "BadRequest", 404: "NotFound", 500: "SigningFailure"}),
 
     op("ca.import_alternate:POST", tag="Certificate Authorities", role="admin", summary="Import an externally issued cross-certificate",
        description="Attaches a certificate for this CA's key issued outside Chancery; the public key must match.",
@@ -439,7 +441,7 @@ _add(
        body=[*SUBJECT_FIELDS, int_field("ca_id", "Issuing CA.", required=True), CERT_KEY_TYPE_FIELD, KEY_SIZE_FIELD,
              LEAF_VALIDITY_FIELD, SAN_FIELD, PROFILE_FIELD, CRL_DP_FIELD, *KU_FIELDS, *EKU_FIELDS],
        responses={201: ("The new certificate.", "CertificateDetail"), 400: "BadRequest", 403: "Forbidden",
-                  404: "NotFound", 500: "ServerError"}),
+                  404: "NotFound", 500: "SigningFailure"}),
 
     op("certificates.detail:GET", tag="Certificates", role="any", summary="Get a certificate",
        description="A requester may only read certificates issued from their own CSRs.",
@@ -465,7 +467,7 @@ _add(
              CRL_DP_FIELD],
        responses={201: ("The successor (`old_id` names the predecessor).", "CertificateRenewed"),
                   400: "BadRequest", 403: "Forbidden", 404: "NotFound",
-                  409: ("A renewal already exists; send `force` to issue another.", "Error"), 500: "ServerError"}),
+                  409: ("A renewal already exists; send `force` to issue another.", "Error"), 500: "SigningFailure"}),
 
     op("certificates.download:GET", tag="Certificates", role="any", summary="Download the certificate or its chain",
        description="`pem`/`der` are the certificate alone, `fullchain` = leaf → intermediates → root, `chain` = the "
@@ -528,7 +530,7 @@ _add(
              *KU_FIELDS, *EKU_FIELDS],
        responses={201: ("The issued certificate.", "CertificateDetail"), 400: "BadRequest", 403: "Forbidden",
                   404: "NotFound", 409: ("Already processed, or claimed by a concurrent request.", "Error"),
-                  500: "ServerError"}),
+                  500: "SigningFailure"}),
 
     op("csr.reject:POST", tag="Signing Requests", role="admin", summary="Reject a signing request",
        description="Only a pending CSR can be rejected.",

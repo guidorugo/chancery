@@ -10,7 +10,7 @@ from werkzeug.http import http_date
 
 from ..extensions import db, csrf
 from ..models.ca import CertificateAuthority
-from ..services import audit_service, crl_service, ocsp_service
+from ..services import audit_service, crl_service, crypto_utils, ocsp_service
 from ..services.filenames import content_disposition
 
 public_bp = Blueprint("public", __name__, url_prefix="/public")
@@ -43,9 +43,12 @@ def _current_crl(ca):
                                      details={"trigger": "lazy", "crl_number": ca.crl_number},
                                      actor="system")
             db.session.commit()
-        except Exception:
+        except Exception as exc:
             db.session.rollback()
-            current_app.logger.exception("Lazy CRL refresh failed for CA %s; serving the stale CRL", ca.id)
+            # Every download of an expired CRL comes through here: a CA key that
+            # does not decrypt is one line, not a traceback a request (3.11.2).
+            crypto_utils.log_failure(current_app.logger, "Lazy CRL refresh failed for CA %s; serving the stale CRL",
+                                     ca.id, exc=exc)
     return crl
 
 
@@ -137,6 +140,7 @@ def download_ca_alt_cert(ca_id, alt_id):
 
 def _ocsp_respond(ca, ocsp_request_der):
     passphrase = current_app.config["MASTER_PASSPHRASE"]
+    ca_id = ca.id
     try:
         response_der = ocsp_service.build_ocsp_response(ocsp_request_der, ca, passphrase)
     except ocsp_service.MalformedOcspRequest as exc:
@@ -145,8 +149,11 @@ def _ocsp_respond(ca, ocsp_request_der):
         # traceback in the log for every scanner probe.
         current_app.logger.info("OCSP malformed request for CA %s: %s", ca.id, exc)
         response_der = ocsp_service.malformed_response()
-    except Exception:
-        current_app.logger.exception("OCSP responder error")
+    except Exception as exc:
+        # A CA key that does not decrypt is one line, not a traceback a request
+        # (3.11.2). The answer stays the bare 500: what is wrong with the CA is
+        # for the log, not for an anonymous client.
+        crypto_utils.log_failure(current_app.logger, "OCSP responder error for CA %s", ca_id, exc=exc)
         return "Internal server error", 500
     return Response(response_der, mimetype="application/ocsp-response")
 
