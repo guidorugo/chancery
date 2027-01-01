@@ -6,6 +6,7 @@ with the CA's ACME profile, so profiles, name constraints, key policy and
 certificate policies apply exactly as for a signed CSR.
 """
 import json
+import logging
 import re
 import secrets
 from datetime import datetime, timedelta, timezone
@@ -19,11 +20,18 @@ from ...extensions import db
 from ...models.acme import AcmeAccount, AcmeAuthorization, AcmeChallenge, AcmeEabKey, AcmeNonce, AcmeOrder
 from ...models.certificate import Certificate
 from .. import audit_service, cert_service, crl_service, csr_service, name_constraints, policy, public_url
-from ..crypto_utils import decrypt_secret, encrypt_secret
+from ..crypto_utils import decrypt_secret, encrypt_secret, failure_reason, log_failure
 from . import dns01, jws, validation
 from .problem import AcmeProblem, error_object
 
+logger = logging.getLogger(__name__)
+
 ACTOR = "acme"
+#: What an ACME client is told when the CA could not sign. The cause — a key
+#: that does not decrypt, a token that does not answer — is for the people who
+#: run the server: it goes to the log and into the audit entry, not to the client.
+ISSUANCE_FAILED = ("The certificate was not issued: the CA could not sign it. That is a failure on the "
+                   "server, not a problem with the request. This order is invalid now; place a new one later.")
 _HOSTNAME = re.compile(r"^(?=.{1,253}$)(?!-)([a-z0-9-]{1,63}(?<!-)\.)*[a-z0-9-]{1,63}(?<!-)$")
 REASON_CODES = {0: "unspecified", 1: "key_compromise", 2: "ca_compromise", 3: "affiliation_changed",
                 4: "superseded", 5: "cessation_of_operation", 6: "certificate_hold",
@@ -510,6 +518,7 @@ def finalize(ca, account, order, payload):
     order.status = "processing"
     order.csr_pem = csr.public_bytes(serialization.Encoding.PEM).decode()
     db.session.commit()
+    order_id, ca_id, account_id = order.id, ca.id, account.id   # plain values for the failure branches
     try:
         csr_model = csr_service.import_csr(order.csr_pem, created_by=None, profile_id=profile.id)
         csr_model.common_name = cn or sorted(wanted)[0]
@@ -527,6 +536,23 @@ def finalize(ca, account, order, payload):
                                  details={"ca_id": ca.id, "account_id": account.id, "error": str(exc)})
         db.session.commit()
         raise AcmeProblem("badCSR", str(exc))
+    except Exception as exc:
+        # Not the request's fault: the CA could not sign — its key does not
+        # decrypt under the running passphrase, the token does not answer, the
+        # database is busy. The order was committed as `processing` above, and
+        # up to 3.11.2 it stayed that way (nothing was processing it) until it
+        # expired, while the client was told `serverInternal` and the log got
+        # a traceback for each attempt. RFC 8555 §7.1.6 has one way out of
+        # `processing` on an error: `invalid`.
+        db.session.rollback()
+        log_failure(logger, "ACME order %s of CA %s was not fulfilled", order_id, ca_id, exc=exc)
+        order = db.session.get(AcmeOrder, order_id)
+        order.status = "invalid"
+        order.error_json = json.dumps(error_object("serverInternal", ISSUANCE_FAILED))
+        audit_service.log_action("acme_issuance_failed", target_type="acme_order", target_id=order_id, actor=ACTOR,
+                                 details={"ca_id": ca_id, "account_id": account_id, "error": failure_reason(exc)})
+        db.session.commit()
+        raise AcmeProblem("serverInternal", ISSUANCE_FAILED, status=500)
     certificate.issuance_source = "acme"
     certificate.acme_account_id = account.id
     order.certificate_id = certificate.id
@@ -586,11 +612,18 @@ def revoke(ca, verified, payload):
                                       "by": "account" if verified.account else "certificate-key",
                                       "account_id": verified.account.id if verified.account else None})
     db.session.commit()
+    cert_id, ca_id = cert.id, ca.id
     try:
         crl_service.refresh_crl(ca, current_app.config["MASTER_PASSPHRASE"])
         db.session.commit()
-    except Exception:   # a CRL refresh failure must not undo the revocation (G10-1)
+    except Exception as exc:   # a CRL refresh failure must not undo the revocation (G10-1)
         db.session.rollback()
+        # The client is answered 200 — the certificate is revoked — so this
+        # line is the only trace that the published CRL does not say so yet
+        # (nothing was written up to 3.11.2).
+        log_failure(logger, "CRL refresh after the ACME revocation of certificate %s failed for CA %s "
+                    "(the certificate is revoked; the published CRL does not list it yet)",
+                    cert_id, ca_id, exc=exc)
     return cert
 
 

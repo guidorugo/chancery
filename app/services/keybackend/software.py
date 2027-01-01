@@ -9,15 +9,13 @@ import threading
 import time
 
 from cryptography import x509
-from cryptography.fernet import InvalidToken
 from cryptography.hazmat.primitives import serialization
 from cryptography.x509 import ocsp
 
 from flask import current_app
 
 from .base import KeyBackend, OcspResponseSpec
-from ..crypto_utils import (CaKeyNotDecrypted, encrypt_private_key, decrypt_private_key, generate_key,
-                            hash_for_key)
+from ..crypto_utils import decrypt_ca_key, encrypt_private_key, generate_key, hash_for_key
 
 
 class SoftwareBackend(KeyBackend):
@@ -45,13 +43,9 @@ class SoftwareBackend(KeyBackend):
         return x509.load_pem_x509_certificate(ca.certificate_pem.encode()).public_key()
 
     def _key(self, ca, secret):
-        try:
-            return decrypt_private_key(ca.private_key_enc, self._secret(secret))
-        except InvalidToken:
-            # pyca's exception has no text; this one names the CA and where to
-            # look, for every report that quotes it (3.11.1). `from None`: the
-            # original adds a second traceback and nothing else.
-            raise CaKeyNotDecrypted(getattr(ca, "id", None)) from None
+        # CaKeyNotDecrypted when the passphrase does not open it: the exception
+        # names the CA and where to look, for every report that quotes it (3.11.1).
+        return decrypt_ca_key(ca, self._secret(secret))
 
     def _ocsp_key(self, ca, secret):
         """Cached decrypt for OCSP (C1). TTL 0 disables the cache."""

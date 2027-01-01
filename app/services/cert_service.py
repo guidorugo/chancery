@@ -9,7 +9,7 @@ from cryptography.x509.oid import ExtensionOID, ExtendedKeyUsageOID
 
 from ..extensions import db
 from ..models.certificate import Certificate
-from .crypto_utils import encrypt_private_key, decrypt_private_key, generate_key, key_info
+from .crypto_utils import decrypt_certificate_key, encrypt_private_key, generate_key, key_info
 from .policy import (enforce_public_key_strength, bounded_not_after, build_subject, public_key_of)
 from .keybackend import backend_for_ca
 from . import certificate_policies, name_constraints, pqc, profile_service, san
@@ -529,7 +529,7 @@ def export_pkcs12(certificate, passphrase, export_password):
     if not export_password:
         raise ValueError("An export password is required for PKCS#12.")
 
-    key = decrypt_private_key(certificate.private_key_enc, passphrase)
+    key = decrypt_certificate_key(certificate, passphrase)   # CertificateKeyNotDecrypted when it does not open
 
     # Build CA chain
     from ..models.ca import CertificateAuthority

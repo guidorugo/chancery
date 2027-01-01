@@ -491,11 +491,36 @@ def approve(ca_id):
                              details={"created_by": ca.created_by})
     db.session.commit()
     # The initial CRL was deferred while the CA was pending — publish it now.
-    ca_service.publish_initial_crl(ca, current_app.config["MASTER_PASSPHRASE"])
+    # The approval stands whatever becomes of that; a failure is passed on
+    # with its reason (3.11.3 — until then a bare line in the log was all).
+    reason = ca_service.publish_initial_crl(ca, current_app.config["MASTER_PASSPHRASE"])
+    warning = (f"The CA was approved but its first CRL could not be generated: {reason}. "
+               "Run Generate CRL.") if reason else None
     if wants_json():
-        return jsonify(ca.to_dict(detail=True))
-    flash(f"CA '{ca.name}' approved. It can now issue certificates.", "success")
+        payload = ca.to_dict(detail=True)
+        if warning:
+            payload["warning"] = warning
+        return jsonify(payload)
+    if warning:
+        flash(f"CA '{ca.name}' approved.", "success")
+        flash(warning, "warning")
+    else:
+        flash(f"CA '{ca.name}' approved. It can now issue certificates.", "success")
     return redirect(url_for("ca.detail", ca_id=ca_id))
+
+
+def _key_not_exported(ca, exc, what):
+    """The answer of the two private-key exports for a key that does not
+    decrypt under the running passphrase (3.11.3): the reason, as the requests
+    that need the CA's signature give it since 3.11.2 — HTTP 500 for an API
+    client, a message on the CA's page, one line in the log. Up to 3.11.2 the
+    bare InvalidToken went up to the general 500 handler with a traceback."""
+    logger.error("%s: %s", what, exc)
+    message = f"{what}: {exc}."
+    if wants_json():
+        return api_error(message, 500)
+    flash(message, "danger")
+    return redirect(url_for("ca.detail", ca_id=ca.id))
 
 
 @ca_bp.route("/<int:ca_id>/download", methods=["GET", "POST"])
@@ -548,6 +573,8 @@ def download(ca_id):
         except ValueError as e:
             flash(str(e), "danger")
             return redirect(url_for("ca.detail", ca_id=ca.id))
+        except crypto_utils.CaKeyNotDecrypted as e:
+            return _key_not_exported(ca, e, "The private key was not exported")
         audit_service.log_action("download_ca_private_key", target_type="ca", target_id=ca.id)
         db.session.commit()
         return Response(
@@ -565,6 +592,8 @@ def download(ca_id):
         except ValueError as e:
             flash(str(e), "danger")
             return redirect(url_for("ca.detail", ca_id=ca.id))
+        except crypto_utils.CaKeyNotDecrypted as e:
+            return _key_not_exported(ca, e, "The PKCS#12 bundle was not exported")
         audit_service.log_action("export_ca_pkcs12", target_type="ca", target_id=ca.id)
         db.session.commit()
         return Response(
